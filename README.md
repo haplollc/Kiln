@@ -107,6 +107,24 @@ let fullHeight = Kiln.looksLikeApp(source)
 let check = Kiln.validate(source)   // check.isValid, check.errors
 ```
 
+## Reviewing generated programs
+
+Use one `KilnNetworkSession` per presentation for model output. Install the approval handler in native code outside the rendered program. The default `Kiln.run(source)` overload remains available for trusted programs and permits requests without confirmation.
+
+```swift
+@MainActor
+func offlinePreview(_ source: String) -> (KilnResult, KilnNetworkSession) {
+    let session = KilnNetworkSession(approve: { _ in false })
+    return (Kiln.run(source, network: session), session)
+}
+```
+
+Keep the session while presenting the result. Call `session.cancel()` on dismissal, and resolve any outstanding approval continuation on cancellation. Subscribe to `session.onConsole` for per-run output. Reviewed programs keep their preferences in memory for this presentation. A positive answer allows one request. Inspect the complete URL, method, headers and body before asking the user.
+
+A reviewed session requires HTTPS on port 443, limits methods to GET, HEAD and POST and permits Accept, Accept-Language and Content-Type headers. It uses an ephemeral client without shared cookies, stored credentials or redirects. The reviewed image loader waits for a tap and uses the same policy. Responses are capped at 8 MiB, or 1 MiB for legacy byte expansion. Synchronous rendering never waits on a download. Validation declines requests and cancels work on exit.
+
+These controls cover the interpreter's own request methods. Handle system links using the host's `openURL` environment action and audit any bridges registered by the host. This interpreter is a subset of Swift and does not provide process isolation. Keep credentials and privileged operations in native code.
+
 ## What Kiln runs
 
 **Swift.** Structs as values (copies, `mutating`, memberwise and custom `init`s, `didSet`), classes as references (`ObservableObject` with `@Published`, `@Observable`), enums with raw values, payloads, `CaseIterable` and methods, closures that capture by reference, `switch` with patterns, ranges, tuples and `where`, `if let` / `guard let` / `while let`, optionals with `?.` and `??`, `defer`, `do` / `catch` / `throw`, extensions on your types and on built-in ones, and `Int` and `Double` kept apart. Runaway loops and runaway recursion are stopped and reported; they never hang the app.
@@ -158,7 +176,7 @@ public struct KilnRandom: RandomNumberGenerator { init(seed: UInt64?) }
 Kiln interprets; it does not compile, so some things are out of reach:
 
 - No UIKit or AppKit bridges (`UIViewRepresentable`), no SwiftData or Core Data, no third-party packages.
-- `async` code runs straight through: `Task.sleep` does not wait, and `await URLSession.shared.data(from:)` waits for the response (up to 20 seconds) before the next line runs. `dataTask(with:)` with a completion handler does not wait.
+- The modern engine suspends URLSession requests and `Task.sleep` in tasks. Use explicit awaits and local bindings. Complex async expressions, actors and structured task groups have limited support.
 - Protocols are accepted but conformance is not checked; user-defined property wrappers and result builders are not supported.
 
 When something is out of reach Kiln reports the line it stopped on instead of crashing.

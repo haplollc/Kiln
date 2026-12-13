@@ -251,7 +251,7 @@ public struct DynamicViewBuilder {
         case .asyncImage(let urlString):
             if let url = URL(string: urlString) {
                 return AnyView(
-                    AsyncImage(url: url) { phase in
+                    KilnRemoteImage(url: url, network: state?.network) { phase in
                         switch phase {
                         case .success(let image):
                             image.resizable().scaledToFit()
@@ -276,7 +276,7 @@ public struct DynamicViewBuilder {
             }()
             if let url = URL(string: urlString), !urlString.isEmpty {
                 return AnyView(
-                    AsyncImage(url: url) { phase in
+                    KilnRemoteImage(url: url, network: state?.network) { phase in
                         switch phase {
                         case .success(let image):
                             image.resizable().scaledToFit()
@@ -618,7 +618,7 @@ public struct DynamicViewBuilder {
         }()
         let url = URL(string: urlString)
 
-        return AsyncImage(url: url) { phase in
+        return KilnRemoteImage(url: url, network: state?.network) { phase in
             switch phase {
             case .empty:
                 if let branch = emptyBranch {
@@ -1222,12 +1222,12 @@ public struct DynamicViewBuilder {
             // Wire SwiftUI's real `.onSubmit { … }` so pressing return on a
             // focused TextField triggers the action. The body usually wraps
             // an async call (e.g. `Task { await load() }`), so we kick it
-            // off in a detached Task that delegates to `runAsync` — the
+            // off in a tracked Task that delegates to `runAsync` — the
             // network call inside suspends without blocking the main thread.
             if let state = state {
                 return AnyView(view.onSubmit {
                     KilnLog.d("[SR] .onSubmit fired")
-                    Task { @MainActor in
+                    state.network.launch {
                         await state.runAsync(action)
                     }
                 })
@@ -1245,14 +1245,14 @@ public struct DynamicViewBuilder {
                     // when it changes. The action runs through `runAsync` in
                     // a fresh Task so live-search re-fetches don't block main.
                     let currentValue = state.variables[varName]?.description ?? ""
-                    return AnyView(view.onChange(of: currentValue) { _ in
-                        Task { @MainActor in
+                    return AnyView(view.onChange(of: currentValue) { _, _ in
+                        state.network.launch {
                             await state.runAsync(action)
                         }
                     })
                 } else {
                     return AnyView(view.onAppear {
-                        Task { @MainActor in
+                        state.network.launch {
                             await state.runAsync(action)
                         }
                     })

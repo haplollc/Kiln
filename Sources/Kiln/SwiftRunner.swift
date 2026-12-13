@@ -39,7 +39,7 @@ public final class SwiftRunner: ObservableObject {
     private let lexer = SwiftLexer(source: "")
     private let parser = SwiftParser()
     
-    private init() {}
+    init() {}
     
     /// The outcome of `prepare(_:)`: either a ready-to-render view (with its
     /// interpreter state + AST for a validation probe) or a parse-time failure.
@@ -57,18 +57,13 @@ public final class SwiftRunner: ObservableObject {
     /// and the interpreter state (which `run` otherwise hides inside the AnyView)
     /// to eagerly evaluate the body and invoke handlers. Also updates the
     /// published diagnostics so `run` behaves exactly as before.
-    func prepare(_ code: String) -> Prepared {
+    func prepare(_ code: String, network: KilnNetworkSession? = nil) -> Prepared {
         consoleOutput = ""
         errors = []
         hasView = false
         lastAST = nil
         cleanASTForTesting = nil
         dedupedASTForTesting = nil
-        // Drop the fetch cache so a new code block doesn't see stale URL hits
-        // from the previous run. Within a single run, identical URLs (e.g.
-        // re-fired .onAppear when a tab toggles) still return cached data.
-        SwiftRunnerState.clearFetchCache()
-
         do {
             let lexer = SwiftLexer(source: code)
             let tokens = try lexer.tokenize()
@@ -88,7 +83,8 @@ public final class SwiftRunner: ObservableObject {
 
             if isViewNode(cleanAST) {
                 hasView = true
-                let state = SwiftRunnerState(stateVars)
+                let state = SwiftRunnerState(stateVars, network: network)
+                state.isViewState = true
                 registerDeclarations(ast, state: state)
                 state.typeSchemas = parser.parsedSchemas
                 return Prepared(cleanAST: cleanAST, state: state, consoleOutput: output,
@@ -122,7 +118,11 @@ public final class SwiftRunner: ObservableObject {
 
     /// Run Swift code and return the result
     public func run(_ code: String) -> RunResult {
-        let prepared = prepare(code)
+        run(code, network: KilnNetworkSession())
+    }
+
+    func run(_ code: String, network: KilnNetworkSession) -> RunResult {
+        let prepared = prepare(code, network: network)
         guard prepared.hasView, let cleanAST = prepared.cleanAST, let state = prepared.state else {
             return RunResult(view: nil, consoleOutput: prepared.consoleOutput, errors: prepared.errors)
         }
@@ -139,7 +139,9 @@ public final class SwiftRunner: ObservableObject {
     /// view produced any visible content. Never hangs: the interpreter runs on a
     /// bounded fuel budget (infinite loops become a reported error).
     func probe(_ code: String, ticks: Int, fuel: Int) -> KilnValidation {
-        let prepared = prepare(code)
+        let network = KilnNetworkSession(approve: { _ in false })
+        defer { network.cancel() }
+        let prepared = prepare(code, network: network)
         guard prepared.hasView, let cleanAST = prepared.cleanAST, let state = prepared.state else {
             return KilnValidation(errors: prepared.errors, warnings: [],
                                   renderedContent: false, hasView: false)

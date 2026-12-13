@@ -159,15 +159,31 @@ final class SwiftRunnerInteractiveTests: XCTestCase {
 
     // MARK: - Parser: Append
 
+    @MainActor
     func testAppendOnVariable() throws {
-        let node = try parse("text.append(\"hi\")")
-        if case .compoundAssignment(let v, let op, let val) = node {
-            XCTAssertEqual(v, "text")
-            XCTAssertEqual(op, .plusAssign)
-            XCTAssertEqual(val, .literal(.string("hi")))
-        } else {
-            XCTFail("Expected compoundAssignment with .plusAssign")
+        // Preserve the method until the runtime knows the receiver type.
+        let node = try parse(#"text.append("hi")"#)
+        guard case .methodCall(.variable("text"), "append", let args) = node else {
+            return XCTFail("Expected an append method")
         }
+        XCTAssertEqual(args.first?.value, .literal(.string("hi")))
+        let state = SwiftRunnerState(["text": .string("say "), "items": .array([.number(1)])])
+        state.execute(node)
+        state.execute(try parse("items.append(2)"))
+        XCTAssertEqual(state.variables["text"], .string("say hi"))
+        XCTAssertEqual(state.variables["items"], .array([.number(1), .number(2)]))
+    }
+
+    @MainActor
+    func testRenderingKeepsScratchBindingsLocalAndActionsPublish() throws {
+        let state = SwiftRunnerState(["counter": .number(0)])
+        state.isViewState = true
+        state.execute(try parse("counter += 1"))
+        XCTAssertEqual(state.variables["counter"], .number(0))
+        XCTAssertEqual(state.renderVariables["counter"], .number(1))
+        state.runAction(try parse("counter += 1"))
+        XCTAssertEqual(state.variables["counter"], .number(2))
+        XCTAssertEqual(state.renderVariables["counter"], .number(2))
     }
 
     // MARK: - Parser: Ternary Expressions

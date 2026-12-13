@@ -311,13 +311,20 @@ struct KEParser {
         else { throw error("expected a function name") }
         if atOp("<") { try skipAngles() }
         let params = try parseParams()
-        while let w = cur.identValue, ["async", "throws", "rethrows", "reasync"].contains(w) { next() }
+        var isAsync = false
+        while let w = cur.identValue, ["async", "throws", "rethrows", "reasync"].contains(w) {
+            if w == "async" || w == "reasync" { isAsync = true }
+            next()
+        }
         var ret: KETypeRef? = nil
         if atOp("->") { next(); ret = try parseType() }
         if atIdent("where") { while !at("{") && !atEOF { next() } }
         let body = at("{") ? try parseBlock() : []
-        return KEFuncDecl(name: name, params: params, returnType: ret, body: body, isStatic: mods.contains("static"),
-                          isMutating: mods.contains("mutating"), attributes: attrs, line: line)
+        let function = KEFuncDecl(name: name, params: params, returnType: ret, body: body,
+                                  isStatic: mods.contains("static"), isMutating: mods.contains("mutating"),
+                                  attributes: attrs, line: line)
+        function.isAsync = isAsync
+        return function
     }
 
     private mutating func parseInit(attrs: [KEAttribute]) throws -> KEFuncDecl {

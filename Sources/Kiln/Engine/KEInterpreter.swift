@@ -111,7 +111,11 @@ final class KInterpreter {
     /// A global variable changed: re-render everything.
     var onGlobalChange: (() -> Void)?
 
-    init(program: KEProgram) throws {
+    let network: KilnNetworkSession
+    weak var asyncFrame: KAsyncExecution?
+
+    init(program: KEProgram, network: KilnNetworkSession? = nil) throws {
+        self.network = network ?? KilnNetworkSession()
         self.program = program
         register(program.types, parent: nil)
         for t in program.types where t.kind == .extensionType { applyExtension(t) }
@@ -893,6 +897,11 @@ final class KInterpreter {
 
     /// Call a user function or method with evaluated arguments.
     func invoke(_ decl: KEFuncDecl, args: [KV], labels: [String?], selfContext: KSelfContext?, parent: KEnv) throws -> KV {
+        if decl.isAsync, let frame = asyncFrame {
+            throw KPendingCall {
+                try await frame.invoke(decl, args: args, labels: labels, selfContext: selfContext, parent: parent)
+            }
+        }
         try tick()
         callDepth += 1
         defer { callDepth -= 1 }

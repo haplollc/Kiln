@@ -55,11 +55,20 @@ public enum Kiln {
     /// No compilation step is involved — this is pure interpretation.
     @MainActor
     public static func run(_ code: String) -> KilnResult {
+        run(code, network: KilnNetworkSession())
+    }
+
+    /// Supply one session per rendered program. The host can approve each
+    /// request and cancel timers and in-flight tasks on dismissal.
+    @MainActor
+    public static func run(_ code: String, network: KilnNetworkSession) -> KilnResult {
         // The original interpreter only runs its guided dialect (GameCanvas, onTick,
         // Storage …); everything else goes to the modern engine, whose errors are
         // clearer and which never loops forever on code it can't read.
-        if engine != .legacy, let result = KilnEngine.run(code) { return result }
-        let raw = SwiftRunner.shared.run(code)
+        if engine != .legacy, let result = KilnEngine.run(code, network: network) { return result }
+        let runner = network.isReviewed ? SwiftRunner() : SwiftRunner.shared
+        let raw = runner.run(code, network: network)
+        if network.isReviewed { network.updateConsole(raw.consoleOutput) }
         return KilnResult(
             view: raw.view,
             consoleOutput: raw.consoleOutput,

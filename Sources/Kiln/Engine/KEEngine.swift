@@ -38,15 +38,15 @@ enum KilnEngine {
          "Map(latitude", "Map(markers"].contains { code.contains($0) }
     }
 
-    static func compile(_ code: String) throws -> Compiled {
+    static func compile(_ code: String, network: KilnNetworkSession? = nil) throws -> Compiled {
         let program: KEProgram
         do {
             program = try KEParser.parse(code)
         } catch let e as KESyntaxError {
             throw Failure.syntax(formatSyntaxError(e, code))
         }
-        let interp = try KInterpreter(program: program)
-        interp.consoleSink = { SwiftRunner.shared.consoleOutput = $0 }
+        let interp = try KInterpreter(program: program, network: network)
+        interp.consoleSink = { [weak client = interp.network] in client?.updateConsole($0) }
         guard let root = findRoot(program, interp, code) else {
             let views = program.types.filter { $0.inherits.contains("View") }.map(\.name)
             if views.isEmpty {
@@ -95,10 +95,10 @@ enum KilnEngine {
     // MARK: - Run
 
     /// nil means "use the original interpreter".
-    static func run(_ code: String) -> KilnResult? {
+    static func run(_ code: String, network: KilnNetworkSession? = nil) -> KilnResult? {
         if isLegacyDialect(code) { return nil }
         do {
-            let compiled = try compile(code)
+            let compiled = try compile(code, network: network)
             let view = AnyView(KRootView(compiled: compiled))
             return KilnResult(view: view, consoleOutput: compiled.interp.console, errors: [])
         } catch let f as Failure {
@@ -114,9 +114,11 @@ enum KilnEngine {
 
     static func validate(_ code: String, ticks: Int, fuel: Int) -> KilnValidation? {
         if isLegacyDialect(code) { return nil }
+        let network = KilnNetworkSession(approve: { _ in false })
+        defer { network.cancel() }
         let compiled: Compiled
         do {
-            compiled = try compile(code)
+            compiled = try compile(code, network: network)
         } catch let f as Failure {
             switch f {
             case .syntax(let m), .noView(let m): return KilnValidation(errors: [m], warnings: [], renderedContent: false, hasView: false)

@@ -43,9 +43,10 @@ final class KViewStorage: ObservableObject {
                     if case .string(let segs) = arg.value, case .text(let t)? = segs.first { return t }
                     return nil
                 } ?? p.name)
+                let preferences = interp.network
                 let fallback = value.fields[p.name] ?? .nilValue
                 let box = KBox(get: {
-                    guard let stored = UserDefaults.standard.object(forKey: key) else { return fallback }
+                    guard let stored = preferences.preference(key) else { return fallback }
                     switch fallback {
                     case .int: return .int((stored as? Int) ?? 0)
                     case .double: return .double((stored as? Double) ?? 0)
@@ -54,10 +55,10 @@ final class KViewStorage: ObservableObject {
                     }
                 }, set: { [weak self] v in
                     switch v {
-                    case .int(let i): UserDefaults.standard.set(i, forKey: key)
-                    case .double(let d): UserDefaults.standard.set(d, forKey: key)
-                    case .bool(let b): UserDefaults.standard.set(b, forKey: key)
-                    case .string(let s): UserDefaults.standard.set(s, forKey: key)
+                    case .int(let i): preferences.setPreference(i, forKey: key)
+                    case .double(let d): preferences.setPreference(d, forKey: key)
+                    case .bool(let b): preferences.setPreference(b, forKey: key)
+                    case .string(let s): preferences.setPreference(s, forKey: key)
                     default: break
                     }
                     self?.objectWillChange.send()
@@ -262,6 +263,11 @@ struct KRenderer {
     }
 
     func renderContent(_ f: KV?, _ args: [KV] = []) -> AnyView { renderList(content(f, args)) }
+
+    func asyncAction(_ f: KV?) -> @MainActor @Sendable () async -> Void {
+        guard case .function(let fn)? = f else { return {} }
+        return { [interp] in await interp.performAsync(fn) }
+    }
 
     func action(_ f: KV?) -> () -> Void {
         guard case .function(let fn)? = f else { return {} }
@@ -1020,19 +1026,25 @@ struct KRenderer {
         if let s = (a["url"] ?? a.first)?.asString { url = URL(string: s) }
         let contentFn = a["content"] ?? a.unlabeledFunction(0)
         let placeholderFn = a["placeholder"]
-        guard let contentFn else { return AnyView(AsyncImage(url: url)) }
-        if placeholderFn != nil || closureParamCount(contentFn) == 1 && placeholderFn != nil {
-            return AnyView(AsyncImage(url: url) { image in
-                renderContent(contentFn, [.view(.image(image))])
-            } placeholder: {
-                renderContent(placeholderFn)
-            })
-        }
-        return AnyView(AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image): renderContent(contentFn, [.native(.asyncPhase("success", KRef(image)))])
-            case .failure: renderContent(contentFn, [.native(.asyncPhase("failure", KRef(nil)))])
-            default: renderContent(contentFn, [.native(.asyncPhase("empty", KRef(nil)))])
+        return AnyView(KilnRemoteImage(url: url, network: interp.network) { phase in
+            if let contentFn {
+                if placeholderFn != nil {
+                    if case .success(let image) = phase {
+                        renderContent(contentFn, [.view(.image(image))])
+                    } else {
+                        renderContent(placeholderFn)
+                    }
+                } else {
+                    switch phase {
+                    case .success(let image): renderContent(contentFn, [.native(.asyncPhase("success", KRef(image)))])
+                    case .failure: renderContent(contentFn, [.native(.asyncPhase("failure", KRef(nil)))])
+                    default: renderContent(contentFn, [.native(.asyncPhase("empty", KRef(nil)))])
+                    }
+                }
+            } else if let image = phase.image {
+                image
+            } else {
+                Color.secondary.opacity(0.15)
             }
         })
     }
@@ -1267,11 +1279,10 @@ struct KArgs {
 /// The concrete shape types, so `strokeBorder` (InsettableShape only) works.
 /// A Shape struct written in the interpreted code: its `path(in:)` runs there.
 struct KUserShape: Shape {
-    let value: KStructValue
-    let interp: KInterpreter
+    private let render: @MainActor @Sendable (CGRect) -> Path
 
-    nonisolated func path(in rect: CGRect) -> Path {
-        MainActor.assumeIsolated {
+    @MainActor init(value: KStructValue, interp: KInterpreter) {
+        self.render = { rect in
             guard let m = value.type.method("path") else { return Path(rect) }
             let ctx = KSelfContext(type: value.type, location: .box(KBox(.structV(value))))
             let r = KV.native(.rect(rect.minX, rect.minY, rect.width, rect.height))
@@ -1283,6 +1294,13 @@ struct KUserShape: Shape {
             }
             return Path()
         }
+    }
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        // SwiftUI can ask for geometry on a rendering worker. The live
+        // interpreter is main-actor bound. Never synchronously hop to it.
+        guard Thread.isMainThread else { return Path(rect) }
+        return MainActor.assumeIsolated { render(rect) }
     }
 }
 

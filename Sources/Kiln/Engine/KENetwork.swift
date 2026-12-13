@@ -4,8 +4,7 @@
 //
 //  URLSession and JSONDecoder for interpreted code.
 //  - `try await URLSession.shared.data(from:)` (or `for: URLRequest`) fetches
-//    and returns `(Data, URLResponse)`. Interpreted code has no suspension
-//    points, so the call waits for the response (at most 20 seconds).
+//    and returns `(Data, URLResponse)` in a task without blocking the UI.
 //  - `URLSession.shared.dataTask(with:) { data, response, error in … }.resume()`
 //    fetches in the background and calls back on the main thread.
 //  - `JSONDecoder().decode(T.self, from:)` builds your own Decodable types
@@ -26,7 +25,7 @@ final class KDecoderBox {
 final class KDataTask {
     let request: URLRequest
     let completion: KFunction?
-    var task: URLSessionDataTask?
+    var task: Task<Void, Never>?
     init(request: URLRequest, completion: KFunction?) {
         self.request = request
         self.completion = completion
@@ -57,22 +56,20 @@ extension KBuiltins {
 
     /// `try await URLSession.shared.data(from: url)`.
     @MainActor static func fetch(_ request: URLRequest, _ interp: KInterpreter, _ line: Int) throws -> KV {
-        final class Result: @unchecked Sendable { var data: Data?; var response: URLResponse?; var error: Error? }
-        let result = Result()
-        let done = DispatchSemaphore(value: 0)
-        var req = request
-        req.timeoutInterval = min(req.timeoutInterval, 20)
-        let task = URLSession.shared.dataTask(with: req) { data, response, error in
-            result.data = data; result.response = response; result.error = error
-            done.signal()
+        guard interp.asyncFrame != nil else {
+            throw interp.fail("Use URLSession.data inside .task or Task with try await.", line)
         }
-        task.resume()
-        if done.wait(timeout: .now() + 20) == .timedOut {
-            task.cancel()
-            throw KEThrown(value: errorValue("The request timed out."))
+        let network = interp.network
+        throw KPendingCall {
+            do {
+                let (bytes, response) = try await network.data(for: request)
+                return .tuple([data(bytes), .native(.object("HTTPURLResponse", KRef(response)))], [nil, nil])
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw KEThrown(value: errorValue(error.localizedDescription))
+            }
         }
-        if let error = result.error { throw KEThrown(value: errorValue(error.localizedDescription)) }
-        return .tuple([data(result.data ?? Data()), .native(.object("HTTPURLResponse", KRef(result.response ?? URLResponse())))], [nil, nil])
     }
 
     @MainActor static func networkMethod(_ kind: String, _ ref: KRef<AnyObject>, _ name: String, _ args: [KV], _ labels: [String?],
@@ -90,17 +87,17 @@ extension KBuiltins {
         case ("URLSessionDataTask", "resume"):
             guard let box = ref.value as? KDataTask, box.task == nil else { return .void }
             let completion = box.completion
-            box.task = URLSession.shared.dataTask(with: box.request) { data, response, error in
-                let d = data, r = response, e = error?.localizedDescription
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        interp.perform(completion, [d.map { KBuiltins.data($0) } ?? .nilValue,
-                                                    r.map { .native(.object("HTTPURLResponse", KRef($0))) } ?? .nilValue,
-                                                    e.map { errorValue($0) } ?? .nilValue])
-                    }
+            let request = box.request
+            box.task = interp.network.launch {
+                do {
+                    let (data, response) = try await interp.network.data(for: request)
+                    interp.perform(completion, [KBuiltins.data(data), .native(.object("HTTPURLResponse", KRef(response))), .nilValue])
+                } catch is CancellationError {
+                    return
+                } catch {
+                    interp.perform(completion, [.nilValue, .nilValue, errorValue(error.localizedDescription)])
                 }
             }
-            box.task?.resume()
             return .void
         case ("URLSessionDataTask", "cancel"):
             (ref.value as? KDataTask)?.task?.cancel()

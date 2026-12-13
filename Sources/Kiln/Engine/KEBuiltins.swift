@@ -425,7 +425,10 @@ enum KBuiltins {
         case "print", "debugPrint", "NSLog":
             let sep = arg("separator")?.asString ?? " "
             let items = zip(args, labels).filter { $0.1 == nil }.map { interp.describe($0.0) }
-            interp.console += items.joined(separator: sep) + (arg("terminator")?.asString ?? "\n")
+            let room = 65_536 - interp.console.utf8.count
+            guard room > 0 else { return .void }
+            let text = items.joined(separator: sep) + (arg("terminator")?.asString ?? "\n")
+            interp.console += KilnNetworkSession.truncate(text, to: room)
             return .void
         case "min", "max":
             var vals = zip(args, labels).filter { $0.1 == nil }.map(\.0)
@@ -493,9 +496,7 @@ enum KBuiltins {
             return .array(Array(repeating: args[0], count: arg("count")?.asInt ?? 0))
         case "Task":
             if case .function(let f)? = args.last {
-                DispatchQueue.main.async {
-                    do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                }
+                interp.network.launch { await interp.performAsync(f) }
             }
             return .native(.object("Task", KRef(NSObject())))
         default:
@@ -739,6 +740,8 @@ enum KBuiltins {
             if name == "distantFuture" { return .native(.date(.distantFuture)) }
         case "Animation":
             if let a = animation(name, [], []) { return .native(.animation(KRef(a))) }
+        case "Task":
+            if name == "isCancelled" { return .bool(Task.isCancelled || interp.network.stopped) }
         case "UserDefaults":
             if name == "standard" { return .native(.object("UserDefaults", KRef(UserDefaults.standard))) }
         case "URLSession":
@@ -799,11 +802,17 @@ enum KBuiltins {
             let box = KTimerBox()
             if case .function(let block)? = args.last {
                 let timerValue = KV.native(.timer(KRef(box)))
-                box.timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: repeats) { _ in
-                    MainActor.assumeIsolated {
-                        do { _ = try interp.entry { try interp.call(block, [timerValue], [nil]) } } catch { interp.report(error) }
-                    }
+                let fire: @MainActor @Sendable () -> Void = { [weak interp] in
+                    guard let interp, !interp.network.stopped else { box.invalidate(); return }
+                    interp.perform(block, [timerValue])
+                    if !repeats { box.invalidate() }
                 }
+                let safeInterval = interval.isFinite ? max(1.0 / 120, interval) : 1.0
+                let timer = Timer.scheduledTimer(withTimeInterval: safeInterval, repeats: repeats) { _ in
+                    MainActor.assumeIsolated { fire() }
+                }
+                box.timer = timer
+                interp.network.keep(timer)
             }
             return .native(.timer(KRef(box)))
         case ("Font", _):
@@ -813,8 +822,33 @@ enum KBuiltins {
         case ("Color", _), ("UIColor", _):
             if name == "init" { return try color(argExprs, env, interp, line) }
         case ("Task", "sleep"):
-            interp.warn("Task.sleep runs without waiting in Kiln.")
-            return .void
+            guard interp.asyncFrame != nil else {
+                throw interp.fail("Use Task.sleep inside a task with try await.", line)
+            }
+            let seconds: Double
+            if let nanos = arg("nanoseconds")?.asDouble {
+                seconds = nanos / 1e9
+            } else if case .native(.implicit(let unit, let values))? = arg("for"),
+                      let amount = values.first?.asDouble,
+                      let factor = ["seconds": 1.0, "milliseconds": 1e3, "microseconds": 1e6, "nanoseconds": 1e9][unit] {
+                seconds = amount / factor
+            } else {
+                throw interp.fail("Task.sleep needs a duration.", line)
+            }
+            guard seconds.isFinite, (0...86_400).contains(seconds) else {
+                throw interp.fail("The delay must be between zero and one day.", line)
+            }
+            let session = interp.network
+            throw KPendingCall {
+                try await session.pause(seconds: seconds)
+                return .void
+            }
+        case ("Task", "yield"):
+            if interp.asyncFrame == nil { return .void }
+            throw KPendingCall {
+                await Task.yield()
+                return .void
+            }
         case ("Task", "detached"):
             return try callGlobalValues("Task", args, labels, interp, line)
         case ("AnyTransition", _):
@@ -1616,19 +1650,23 @@ enum KBuiltins {
                 if case .native(.date(let when))? = arg("deadline") ?? args.first { delay = max(0, when.timeIntervalSinceNow) }
                 else if let s = (arg("deadline") ?? args.first)?.asDouble { delay = s }
                 if case .function(let f)? = args.last {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                        MainActor.assumeIsolated {
-                            do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                        }
+                    guard delay.isFinite else { return .void }
+                    let seconds = min(86_400, max(0, delay))
+                    interp.network.launch {
+                        do {
+                            try await Task.sleep(for: .seconds(seconds))
+                            guard !interp.network.stopped, !Task.isCancelled else { return }
+                            _ = try interp.entry { try interp.call(f, [], []) }
+                        } catch is CancellationError {
+                            return
+                        } catch { interp.report(error) }
                     }
                 }
                 return .void
             case ("DispatchQueue", "async"), ("DispatchQueue", "sync"):
                 if case .function(let f)? = args.last {
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                        }
+                    interp.network.launch {
+                        do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
                     }
                 }
                 return .void
@@ -1636,21 +1674,21 @@ enum KBuiltins {
                 let key = arg("forKey")?.asString ?? ""
                 let v = args.first ?? .nilValue
                 switch v {
-                case .int(let i): UserDefaults.standard.set(i, forKey: "kiln." + key)
-                case .double(let d): UserDefaults.standard.set(d, forKey: "kiln." + key)
-                case .string(let s): UserDefaults.standard.set(s, forKey: "kiln." + key)
-                case .bool(let b): UserDefaults.standard.set(b, forKey: "kiln." + key)
-                default: UserDefaults.standard.set(interp.describe(v), forKey: "kiln." + key)
+                case .int(let i): interp.network.setPreference(i, forKey: "kiln." + key)
+                case .double(let d): interp.network.setPreference(d, forKey: "kiln." + key)
+                case .string(let s): interp.network.setPreference(s, forKey: "kiln." + key)
+                case .bool(let b): interp.network.setPreference(b, forKey: "kiln." + key)
+                default: interp.network.setPreference(interp.describe(v), forKey: "kiln." + key)
                 }
                 return .void
-            case ("UserDefaults", "integer"): return .int(UserDefaults.standard.integer(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "double"): return .double(UserDefaults.standard.double(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "bool"): return .bool(UserDefaults.standard.bool(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "string"): return UserDefaults.standard.string(forKey: "kiln." + (arg("forKey")?.asString ?? "")).map { .string($0) } ?? .nilValue
+            case ("UserDefaults", "integer"): return .int((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Int) ?? 0)
+            case ("UserDefaults", "double"): return .double((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Double) ?? 0)
+            case ("UserDefaults", "bool"): return .bool((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Bool) ?? false)
+            case ("UserDefaults", "string"): return (interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? String).map { .string($0) } ?? .nilValue
             case ("UserDefaults", "object"), ("UserDefaults", "data"), ("UserDefaults", "array"), ("UserDefaults", "stringArray"), ("UserDefaults", "dictionary"):
                 return .nilValue
             case ("UserDefaults", "removeObject"):
-                UserDefaults.standard.removeObject(forKey: "kiln." + (arg("forKey")?.asString ?? "")); return .void
+                interp.network.setPreference(nil, forKey: "kiln." + (arg("forKey")?.asString ?? "")); return .void
             case ("Calendar", _):
                 return try calendarMethod(name, args, labels, interp, line)
             case ("DateFormatter", "string"):

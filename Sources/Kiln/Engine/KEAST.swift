@@ -220,6 +220,7 @@ final class KEFuncDecl {
     var params: [KEParam]
     var returnType: KETypeRef?
     var body: [KEStmt]
+    var isAsync = false
     var isStatic: Bool
     var isMutating: Bool
     var attributes: [KEAttribute]

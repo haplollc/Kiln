@@ -179,9 +179,9 @@ enum KModifiers {
         case "onDisappear":
             return AnyView(view.onDisappear(perform: r.action(arg("perform") ?? m.args.last)))
         case "task":
-            let run = r.action(m.args.last)
-            if let id = arg("id") { return AnyView(view.task(id: id) { run() }) }
-            return AnyView(view.task { run() })
+            let run = r.asyncAction(m.args.last)
+            if let id = arg("id") { return AnyView(view.task(id: id) { await run() }) }
+            return AnyView(view.task { await run() })
         case "onChange":
             let value = arg("of") ?? first ?? .void
             guard case .function(let fn)? = m.args.last else { return view }
@@ -198,8 +198,8 @@ enum KModifiers {
             return view
         case "onSubmit": return AnyView(view.onSubmit(r.action(m.args.last)))
         case "refreshable":
-            let run = r.action(m.args.last)
-            return AnyView(view.refreshable { run() })
+            let run = r.asyncAction(m.args.last)
+            return AnyView(view.refreshable { await run() })
         case "swipeActions":
             let content = r.renderContent(m.args.last)
             let edge: HorizontalEdge = { if case .native(.implicit("leading", _))? = arg("edge") { return .leading }; return .trailing }()

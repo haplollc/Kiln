@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import os
 import Combine
 
 /// Reactive state store for SwiftRunner interactive views.
@@ -24,11 +25,16 @@ public final class SwiftRunnerState: ObservableObject {
     /// instead, so they can't trigger the "modify state during view update"
     /// infinite re-render loop that otherwise hangs the app.
     public var actionDepth = 0
+    /// A standalone evaluator publishes its results directly. A rendered
+    /// view must keep body bindings local except during an explicit action.
+    var isViewState = false
+    @TaskLocal private static var asynchronousAction: ObjectIdentifier?
 
     /// Run a user action and publish exactly one change afterward. All state
     /// mutations inside go to `variables` (reactive); the single re-render happens
     /// when this returns.
     public func runAction(_ node: ViewNode) {
+        guard !network.stopped else { return }
         actionDepth += 1
         defer { actionDepth -= 1; loopControl = nil }
         execute(node)
@@ -126,9 +132,9 @@ public final class SwiftRunnerState: ObservableObject {
     /// action (so the UI updates), or the non-reactive `renderVariables` during
     /// render (so a body-time computation can't loop the renderer).
     func setVariable(_ name: String, _ value: Value) {
-        if actionDepth > 0 {
+        if !isViewState || actionDepth > 0 || Self.asynchronousAction == ObjectIdentifier(self) {
             variables[name] = value
-            renderVariables[name] = value
+            if isViewState || renderVariables[name] != nil { renderVariables[name] = value }
         } else {
             renderVariables[name] = value
         }
@@ -169,7 +175,10 @@ public final class SwiftRunnerState: ObservableObject {
     /// Swift's defer semantics.
     private var deferFrames: [[ViewNode]] = []
 
-    public init(_ initial: [String: Value] = [:]) {
+    let network: KilnNetworkSession
+
+    public init(_ initial: [String: Value] = [:], network: KilnNetworkSession? = nil) {
+        self.network = network ?? KilnNetworkSession()
         self.variables = initial
         KilnLog.d("INIT_VARS keys=\(initial.keys.sorted())")
     }
@@ -313,22 +322,21 @@ public final class SwiftRunnerState: ObservableObject {
     /// real `await URLSession.shared.data(from:)` in `performAsyncFetch`
     /// suspends without blocking the main thread.
     public func runAsync(_ action: ViewNode) async {
-        // Async actions (.task / .onChange / .onSubmit) are still ACTIONS: raise
-        // actionDepth so their state writes target the reactive `variables` and
-        // re-render, mirroring the sync `runAction`.
-        actionDepth += 1
-        defer { actionDepth -= 1 }
+        // A suspended action cannot turn the next SwiftUI body into an action.
+        guard !network.stopped, !Task.isCancelled else { return }
         do {
-            try await executeWithReturnAsync(action)
+            try await Self.$asynchronousAction.withValue(ObjectIdentifier(self)) {
+                try await executeWithReturnAsync(action)
+            }
         } catch let signal as ReturnSignal {
             _ = signal // top-level return is a no-op
         } catch {
-            print("[State] runAsync threw: \(error)")
+            KilnLog.d("[State] runAsync threw: \(error)")
         }
     }
 
     private func executeWithReturnAsync(_ node: ViewNode) async throws {
-        guard consumeFuel() else { return }
+        guard !network.stopped, !Task.isCancelled, consumeFuel() else { return }
         switch node {
         case .block(let stmts):
             for s in stmts {
@@ -353,6 +361,8 @@ public final class SwiftRunnerState: ObservableObject {
             try await executeWithReturnAsync(body)
         case .guardLet(let name, let valueNode, let elseBlock):
             let v = await evaluateAsync(valueNode)
+            try Task.checkCancellation()
+            guard !network.stopped else { throw CancellationError() }
             if case .nil = v {
                 try await executeWithReturnAsync(elseBlock)
             } else {
@@ -368,13 +378,19 @@ public final class SwiftRunnerState: ObservableObject {
             _ = await evaluateAsync(node)
         case .compoundAssignment(let variable, let op, let valueNode):
             let newValue = await evaluateAsync(valueNode)
+            try Task.checkCancellation()
+            guard !network.stopped else { throw CancellationError() }
             applyCompoundAssignment(variable: variable, op: op, newValue: newValue)
         case .assignment(let name, _, let value):
             let val = await evaluateAsync(value)
+            try Task.checkCancellation()
+            guard !network.stopped else { throw CancellationError() }
             variables[name] = val
             renderVariables[name] = val
         case .tupleBinding(let names, let valueNode):
             let v = await evaluateAsync(valueNode)
+            try Task.checkCancellation()
+            guard !network.stopped else { throw CancellationError() }
             if case .array(let arr) = v {
                 for (i, optName) in names.enumerated() {
                     guard let n = optName else { continue }
@@ -385,6 +401,8 @@ public final class SwiftRunnerState: ObservableObject {
             }
         case .propertyAssignment(let target, let op, let valueNode):
             let newValue = await evaluateAsync(valueNode)
+            try Task.checkCancellation()
+            guard !network.stopped else { throw CancellationError() }
             applyPropertyAssignment(target: target, op: op, newValue: newValue)
         default:
             execute(node)
@@ -392,7 +410,7 @@ public final class SwiftRunnerState: ObservableObject {
     }
 
     private func evaluateAsync(_ node: ViewNode) async -> Value {
-        guard consumeFuel() else { return .nil }
+        guard !network.stopped, !Task.isCancelled, consumeFuel() else { return .nil }
         switch node {
         case .methodCall(let obj, let method, let args):
             // Type-prefixed user-function dispatch first (e.g. BookService.search).
@@ -418,7 +436,7 @@ public final class SwiftRunnerState: ObservableObject {
                 } else if case .string(let s) = urlVal {
                     urlString = s
                 }
-                return await Self.performAsyncFetch(urlString: urlString)
+                return await performAsyncFetch(urlString: urlString)
             }
             return evaluateMethodCall(obj: objVal, method: method, args: args)
 
@@ -473,14 +491,14 @@ public final class SwiftRunnerState: ObservableObject {
     private func callUserFunctionAsync(key: String, arguments: [Argument]) async -> Value {
         guard let decl = functions[key],
               case .functionDecl(_, let params, let body, _, _) = decl else {
-            print("[SR] callUserFunctionAsync: '\(key)' NOT FOUND")
+            KilnLog.d("[SR] callUserFunctionAsync: '\(key)' NOT FOUND")
             return .nil
         }
-        print("[SR] callUserFunctionAsync: enter '\(key)'")
+        KilnLog.d("[SR] callUserFunctionAsync: enter '\(key)'")
 
         var prior: [String: Value?] = [:]
         for (i, param) in params.enumerated() {
-            prior[param.internalName] = variables[param.internalName]
+            prior[param.internalName] = .some(variables[param.internalName])
             let value: Value
             if let external = param.externalLabel,
                let labeled = arguments.first(where: { $0.label == external }) {
@@ -503,12 +521,12 @@ public final class SwiftRunnerState: ObservableObject {
         } catch let signal as ReturnSignal {
             result = signal.value
         } catch {
-            print("[State] async user-function '\(key)' threw: \(error)")
+            KilnLog.d("[State] async user-function '\(key)' threw: \(error)")
         }
         // Run defers (sync — they typically mutate state synchronously).
         let defers = deferFrames.removeLast()
-        for body in defers.reversed() {
-            print("[State] running async-deferred block for '\(key)'")
+        for body in defers.reversed() where !network.stopped && !Task.isCancelled {
+            KilnLog.d("[State] running async-deferred block for '\(key)'")
             execute(body)
         }
         // Restore parameter slots.
@@ -516,38 +534,34 @@ public final class SwiftRunnerState: ObservableObject {
             if let v = oldValue { variables[name] = v }
             else { variables.removeValue(forKey: name) }
         }
-        print("[SR] callUserFunctionAsync: exit '\(key)'")
+        KilnLog.d("[SR] callUserFunctionAsync: exit '\(key)'")
         return result
     }
 
-    /// Real async URLSession fetch. Uses the same URL-keyed cache as the
-    /// synchronous fallback so identical fetches return instantly.
-    nonisolated static func performAsyncFetch(urlString: String) async -> Value {
-        fetchCacheLock.lock()
-        let cached = fetchCache[urlString]
-        fetchCacheLock.unlock()
-        if let (bytes, status) = cached {
-            print("[SR] performAsyncFetch: ✓ cache hit (\(bytes.count) bytes) for \(urlString.prefix(120))")
-            return makeFetchTuple(bytes: bytes, status: status)
-        }
-
-        print("[SR] performAsyncFetch: URL = \(urlString)")
-        guard let url = URL(string: urlString) else {
-            print("[SR] performAsyncFetch: ❌ invalid URL string")
-            return .array([.nil, .nil])
-        }
-
+    /// The legacy interpreter represents bytes as individual numeric values.
+    /// Bound that expansion and only reuse public responses inside this view.
+    func performAsyncFetch(urlString: String) async -> Value {
+        let failure = Value.array([.nil, .nil])
+        guard !Task.isCancelled, !network.stopped, let url = URL(string: urlString) else { return failure }
+        if let hit = cachedTuple(urlString) { return hit }
+        let generation = Self.cacheEpoch.withLock { $0 }
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            fetchCacheLock.lock()
-            fetchCache[urlString] = (data, status)
-            fetchCacheLock.unlock()
-            print("[SR] performAsyncFetch: ✓ \(data.count) bytes, status \(status)")
-            return makeFetchTuple(bytes: data, status: status)
+            let (bytes, response) = try await network.data(for: URLRequest(url: url))
+            guard bytes.count <= 1 << 20 else { return failure }
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let policy = http?.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
+            if status == 200, network.review == nil, url.query == nil, urlString.utf8.count <= 8192,
+               !["private", "no-store", "no-cache", "max-age"].contains(where: policy.contains),
+               generation == Self.cacheEpoch.withLock({ $0 }) {
+                if fetchCache.count >= 8 || fetchCache.values.reduce(bytes.count, { $0 + $1.data.count }) > 1 << 20 {
+                    fetchCache.removeAll()
+                }
+                fetchCache[urlString] = (bytes, .now.advanced(by: .seconds(30)))
+            }
+            return Self.makeFetchTuple(bytes: bytes, status: status)
         } catch {
-            print("[SR] performAsyncFetch: ❌ \(error)")
-            return .array([.nil, .nil])
+            return failure
         }
     }
 
@@ -1055,7 +1069,7 @@ public final class SwiftRunnerState: ObservableObject {
                     return "<untagged>"
                 }()
                 let availableKeys = dict.keys.sorted().joined(separator: ", ")
-                print("[SR] propertyAccess MISS: \(typeTag).\(prop) — keys available: [\(availableKeys.prefix(200))]")
+                KilnLog.d("[SR] propertyAccess MISS: \(typeTag).\(prop) — keys available: [\(availableKeys.prefix(200))]")
                 return .nil
             }
             // Tuple/array index access: value.0, value.1
@@ -1142,22 +1156,22 @@ public final class SwiftRunnerState: ObservableObject {
             } else if case .string(let s) = urlVal {
                 urlString = s
             }
-            return Self.performSyncFetch(urlString: urlString)
+            return performSyncFetch(urlString: urlString)
 
         // JSONDecoder().decode(T.self, from: data)
         case ("JSONDecoder", "decode"):
             let fromArg = args.first(where: { $0.label == "from" })?.value
                 ?? args.dropFirst().first?.value
             guard let fromExpr = fromArg else {
-                print("[SR] JSONDecoder.decode: ❌ no `from:` arg")
+                KilnLog.d("[SR] JSONDecoder.decode: ❌ no `from:` arg")
                 return .nil
             }
             let dataValue = evaluate(fromExpr)
             guard let jsonBytes = Self.bytesFromDataValue(dataValue) else {
-                print("[SR] JSONDecoder.decode: ❌ data arg isn't a Data-shaped value: \(dataValue.description.prefix(80))")
+                KilnLog.d("[SR] JSONDecoder.decode: ❌ data arg isn't a Data-shaped value: \(dataValue.description.prefix(80))")
                 return .nil
             }
-            print("[SR] JSONDecoder.decode: decoding \(jsonBytes.count) bytes")
+            KilnLog.d("[SR] JSONDecoder.decode: decoding \(jsonBytes.count) bytes")
             // Plan 5 capstone: extract type name from the first positional arg
             // so computed properties defined on the type can dispatch at access time.
             let typeName: String? = {
@@ -1173,13 +1187,13 @@ public final class SwiftRunnerState: ObservableObject {
                     result = tagWithSchema(result, asType: t)
                 }
                 if case .object(let d) = result {
-                    print("[SR] JSONDecoder.decode: ✓ top-level keys = \(d.keys.sorted()), tagged as '\(typeName ?? "?")'")
+                    KilnLog.d("[SR] JSONDecoder.decode: ✓ top-level keys = \(d.keys.sorted()), tagged as '\(typeName ?? "?")'")
                 } else if case .array(let a) = result {
-                    print("[SR] JSONDecoder.decode: ✓ top-level array of \(a.count), tagged as '\(typeName ?? "?")'")
+                    KilnLog.d("[SR] JSONDecoder.decode: ✓ top-level array of \(a.count), tagged as '\(typeName ?? "?")'")
                 }
                 return result
             } catch {
-                print("[SR] JSONDecoder.decode: ❌ JSON parse failed: \(error)")
+                KilnLog.d("[SR] JSONDecoder.decode: ❌ JSON parse failed: \(error)")
                 return .nil
             }
 
@@ -1321,64 +1335,29 @@ public final class SwiftRunnerState: ObservableObject {
         return comps.url?.absoluteString ?? base
     }
 
-    /// Process-wide cache for `performSyncFetch`. Keyed by URL string. Lives
-    /// for the lifetime of the runner so re-mounted views (e.g. switching tabs
-    /// in SwiftCodeRunnerSheet) don't re-issue identical network requests
-    /// and re-block the main thread.
-    private nonisolated(unsafe) static var fetchCache: [String: (Data, Int)] = [:]
-    private nonisolated(unsafe) static let fetchCacheLock = NSLock()
+    private nonisolated static let cacheEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private var localEpoch: UInt64 = 0
+    private var fetchCache: [String: (data: Data, expires: ContinuousClock.Instant)] = [:]
 
-    /// Reset the in-memory fetch cache. Useful between SwiftRunner runs.
+    /// Invalidate every instance without retaining any of them or sharing responses.
     public nonisolated static func clearFetchCache() {
-        fetchCacheLock.lock()
-        fetchCache.removeAll(keepingCapacity: false)
-        fetchCacheLock.unlock()
+        cacheEpoch.withLock { $0 &+= 1 }
     }
 
-    /// Synchronous fetch — blocks the calling thread via a DispatchSemaphore.
-    /// Returns `(Data-shaped Value, HTTPURLResponse-shaped Value)` tuple encoded
-    /// as `.array([dataValue, responseValue])`.
-    ///
-    /// Cached by URL string: identical fetches return instantly. This matters
-    /// because `.task` and `.onAppear` actions fire every time a SwiftUI view
-    /// re-mounts (e.g. switching tabs in SwiftCodeRunnerSheet), and without
-    /// caching, every re-mount blocks the main thread for the full HTTP RTT.
-    nonisolated static func performSyncFetch(urlString: String) -> Value {
-        // Fast path: cached hit returns immediately, off the main-thread block.
-        fetchCacheLock.lock()
-        let cached = fetchCache[urlString]
-        fetchCacheLock.unlock()
-        if let (bytes, status) = cached {
-            print("[SR] performSyncFetch: ✓ cache hit (\(bytes.count) bytes) for \(urlString.prefix(120))")
-            return makeFetchTuple(bytes: bytes, status: status)
+    private func cachedTuple(_ key: String) -> Value? {
+        let epoch = Self.cacheEpoch.withLock { $0 }
+        if epoch != localEpoch {
+            fetchCache.removeAll()
+            localEpoch = epoch
         }
+        guard let cached = fetchCache[key], cached.expires > .now else { return nil }
+        return Self.makeFetchTuple(bytes: cached.data, status: 200)
+    }
 
-        print("[SR] performSyncFetch: URL = \(urlString)")
-        guard let url = URL(string: urlString) else {
-            print("[SR] performSyncFetch: ❌ invalid URL string")
-            return .array([.nil, .nil])
-        }
-        let semaphore = DispatchSemaphore(value: 0)
-        var resultBytes: Data? = nil
-        var resultStatus: Int = 0
-
-        let task = URLSession.shared.dataTask(with: url) { data, response, _ in
-            resultBytes = data
-            if let http = response as? HTTPURLResponse {
-                resultStatus = http.statusCode
-            }
-            semaphore.signal()
-        }
-        task.resume()
-        _ = semaphore.wait(timeout: .now() + 15)
-
-        if let bytes = resultBytes {
-            fetchCacheLock.lock()
-            fetchCache[urlString] = (bytes, resultStatus)
-            fetchCacheLock.unlock()
-        }
-
-        return makeFetchTuple(bytes: resultBytes, status: resultStatus)
+    /// Synchronous rendering may read a cached value, never start a network request.
+    func performSyncFetch(urlString: String) -> Value {
+        guard !network.stopped, let hit = cachedTuple(urlString) else { return .array([.nil, .nil]) }
+        return hit
     }
 
     /// Build the `(data, response)` tuple Value the user's `URLSession.shared.data(from:)`
@@ -1429,7 +1408,7 @@ public final class SwiftRunnerState: ObservableObject {
             break
         }
         guard case .variable(let rootName) = node else {
-            print("[State] propertyAssignment: unsupported root \(node)")
+            KilnLog.d("[State] propertyAssignment: unsupported root \(node)")
             return
         }
 
@@ -2009,17 +1988,10 @@ public final class SwiftRunnerState: ObservableObject {
             return .string(UUID().uuidString)
 
         case "print":
-            // User-code `print(...)` — three sinks so output is visible
-            // regardless of where you're looking:
-            //   1. Swift.print → Xcode debug console (when attached)
-            //   2. NSLog → device console + os_log archive
-            //   3. SwiftRunner.shared.consoleOutput → SwiftCodeRunnerSheet's
-            //      "Console" tab in the running app, live as runtime fires.
+            // User output belongs in the visible app console only.
             let pieces: [String] = arguments.map { evaluate($0.value).description }
             let line = pieces.joined(separator: " ")
-            Swift.print("[USER] " + line)
-            NSLog("[USER] %@", line)
-            SwiftRunner.shared.consoleOutput += line + "\n"
+            network.updateConsole(line + "\n", append: true)
             return .nil
 
         case "_dictLiteral":
@@ -2122,17 +2094,13 @@ public final class SwiftRunnerState: ObservableObject {
             // Open Library search. Accepts either `searchBooks("harry")` or
             // `searchBooks(query: "harry")`. Writes results to `books` and toggles
             // `isLoading` via the reactive `variables` store.
-            print("[searchBooks] evaluateFunction entered, args=\(arguments)")
             let queryValue: Value
             if let q = arguments.first(where: { $0.label == "query" })?.value {
                 queryValue = evaluate(q)
-                print("[searchBooks] resolved query from label 'query' → \(queryValue)")
             } else if let first = arguments.first {
                 queryValue = evaluate(first.value)
-                print("[searchBooks] resolved query from first arg → \(queryValue)")
             } else {
                 queryValue = .nil
-                print("[searchBooks] no args — empty query")
             }
             // Treat real `.nil` as empty — the stringified description of `.nil` is
             // the literal "nil", which would otherwise leak into an API call.
@@ -2204,11 +2172,27 @@ public final class SwiftRunnerState: ObservableObject {
     // MARK: - Book search networking
 
     /// In-flight search task, cancelled whenever a new search starts (debounce).
-    private nonisolated(unsafe) static var currentBookSearchTask: URLSessionDataTask?
+    private var currentBookSearchTask: Task<Void, Never>?
 
     /// Monotonic request id so late responses from a cancelled search don't overwrite
     /// the results of a newer one.
-    private nonisolated(unsafe) static var bookSearchGeneration: UInt64 = 0
+    private var bookSearchGeneration: UInt64 = 0
+
+    private func fetchBookData(
+        _ url: URL, completion: @escaping @MainActor (Data?, Error?) -> Void
+    ) -> Task<Void, Never>? {
+        let client = network
+        return client.launch {
+            do {
+                let (bytes, _) = try await client.data(for: URLRequest(url: url))
+                completion(bytes, nil)
+            } catch is CancellationError {
+                return
+            } catch {
+                completion(nil, error)
+            }
+        }
+    }
 
     /// Kick off an Open Library search against `https://openlibrary.org/search.json?q=…`
     /// and, on completion, write an `[Book]`-shaped array into `variables["books"]`.
@@ -2216,13 +2200,12 @@ public final class SwiftRunnerState: ObservableObject {
     /// `variables["lastError"]` so the view can react to fetch state.
     private func performOpenLibrarySearch(query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        print("[searchBooks] called with query=\"\(query)\" trimmed=\"\(trimmed)\"")
 
         // Empty query: clear results immediately, skip the network roundtrip.
         guard !trimmed.isEmpty else {
-            print("[searchBooks] empty query — clearing results")
-            Self.currentBookSearchTask?.cancel()
-            Self.currentBookSearchTask = nil
+            currentBookSearchTask?.cancel()
+            currentBookSearchTask = nil
+            bookSearchGeneration &+= 1
             self.variables["books"] = .array([])
             self.variables["bookCount"] = .number(0)
             self.variables["isLoading"] = .boolean(false)
@@ -2230,9 +2213,9 @@ public final class SwiftRunnerState: ObservableObject {
             return
         }
 
-        Self.currentBookSearchTask?.cancel()
-        Self.bookSearchGeneration &+= 1
-        let generation = Self.bookSearchGeneration
+        currentBookSearchTask?.cancel()
+        bookSearchGeneration &+= 1
+        let generation = bookSearchGeneration
 
         self.variables["isLoading"] = .boolean(true)
         self.variables["lastError"] = .string("")
@@ -2245,85 +2228,73 @@ public final class SwiftRunnerState: ObservableObject {
         ]
         guard let url = comps.url else { return }
 
-        print("[searchBooks] firing request: \(url)")
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
-            print("[searchBooks] response received — data=\(data?.count ?? -1) bytes, error=\(error?.localizedDescription ?? "nil"), status=\((response as? HTTPURLResponse)?.statusCode ?? -1)")
-            Task { @MainActor in
-                guard let self = self else {
-                    print("[searchBooks] self is nil — aborting")
-                    return
-                }
-                // Skip stale responses superseded by a newer query.
-                guard generation == Self.bookSearchGeneration else {
-                    print("[searchBooks] stale response (gen \(generation) vs current \(Self.bookSearchGeneration)) — dropping")
-                    return
-                }
+        currentBookSearchTask = fetchBookData(url) { [weak self] data, error in
+            guard let self = self else {
+                return
+            }
+            // Skip stale responses superseded by a newer query.
+            guard generation == self.bookSearchGeneration else {
+                return
+            }
 
-                if let error = error as NSError?, error.code != NSURLErrorCancelled {
-                    print("[searchBooks] network error: \(error.localizedDescription)")
-                    self.variables["lastError"] = .string(error.localizedDescription)
-                    self.variables["isLoading"] = .boolean(false)
-                    return
-                }
-
-                guard let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let docs = json["docs"] as? [[String: Any]] else {
-                    print("[searchBooks] JSON parse failed or no 'docs' array")
-                    self.variables["books"] = .array([])
-                    self.variables["bookCount"] = .number(0)
-                    self.variables["isLoading"] = .boolean(false)
-                    return
-                }
-                print("[searchBooks] parsed \(docs.count) docs")
-
-                // Track ISBNs so we can enrich with the bibkeys API in a second call.
-                var isbnsToEnrich: [String] = []
-
-                let books: [Value] = docs.prefix(15).map { doc in
-                    var dict: [String: Value] = [:]
-                    dict["title"] = .string((doc["title"] as? String) ?? "Untitled")
-                    if let names = doc["author_name"] as? [String], let first = names.first {
-                        dict["author"] = .string(first)
-                    } else {
-                        dict["author"] = .string("Unknown author")
-                    }
-                    if let year = doc["first_publish_year"] as? Int {
-                        dict["year"] = .string(String(year))
-                    } else {
-                        dict["year"] = .string("—")
-                    }
-                    // First ISBN becomes the book's identity for enrichment and for
-                    // the cover URL (ISBN-based covers are more consistent than cover_i).
-                    let firstIsbn = (doc["isbn"] as? [String])?.first ?? ""
-                    dict["isbn"] = .string(firstIsbn)
-                    if !firstIsbn.isEmpty {
-                        isbnsToEnrich.append(firstIsbn)
-                        dict["coverURL"] = .string("https://covers.openlibrary.org/b/isbn/\(firstIsbn)-M.jpg")
-                    } else if let coverId = doc["cover_i"] as? Int {
-                        dict["coverURL"] = .string("https://covers.openlibrary.org/b/id/\(coverId)-M.jpg")
-                    } else {
-                        dict["coverURL"] = .string("")
-                    }
-                    // Defaults so the view can bind safely before enrichment completes.
-                    dict["publisher"] = .string("")
-                    dict["pages"] = .string("")
-                    return .object(dict)
-                }
-
-                self.variables["books"] = .array(books)
-                self.variables["bookCount"] = .number(Double(books.count))
+            if let error = error as NSError?, error.code != NSURLErrorCancelled {
+                self.variables["lastError"] = .string(error.localizedDescription)
                 self.variables["isLoading"] = .boolean(false)
-                print("[searchBooks] wrote \(books.count) books to state")
+                return
+            }
 
-                // Kick off second call: enrich each book with publisher / pages / larger cover.
-                if !isbnsToEnrich.isEmpty {
-                    self.performBibkeysEnrichment(isbns: isbnsToEnrich, generation: generation)
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let docs = json["docs"] as? [[String: Any]] else {
+                self.variables["books"] = .array([])
+                self.variables["bookCount"] = .number(0)
+                self.variables["isLoading"] = .boolean(false)
+                return
+            }
+
+            // Track ISBNs so we can enrich with the bibkeys API in a second call.
+            var isbnsToEnrich: [String] = []
+
+            let books: [Value] = docs.prefix(15).map { doc in
+                var dict: [String: Value] = [:]
+                dict["title"] = .string((doc["title"] as? String) ?? "Untitled")
+                if let names = doc["author_name"] as? [String], let first = names.first {
+                    dict["author"] = .string(first)
+                } else {
+                    dict["author"] = .string("Unknown author")
                 }
+                if let year = doc["first_publish_year"] as? Int {
+                    dict["year"] = .string(String(year))
+                } else {
+                    dict["year"] = .string("—")
+                }
+                // First ISBN becomes the book's identity for enrichment and for
+                // the cover URL (ISBN-based covers are more consistent than cover_i).
+                let firstIsbn = (doc["isbn"] as? [String])?.first ?? ""
+                dict["isbn"] = .string(firstIsbn)
+                if !firstIsbn.isEmpty {
+                    isbnsToEnrich.append(firstIsbn)
+                    dict["coverURL"] = .string("https://covers.openlibrary.org/b/isbn/\(firstIsbn)-M.jpg")
+                } else if let coverId = doc["cover_i"] as? Int {
+                    dict["coverURL"] = .string("https://covers.openlibrary.org/b/id/\(coverId)-M.jpg")
+                } else {
+                    dict["coverURL"] = .string("")
+                }
+                // Defaults so the view can bind safely before enrichment completes.
+                dict["publisher"] = .string("")
+                dict["pages"] = .string("")
+                return .object(dict)
+            }
+
+            self.variables["books"] = .array(books)
+            self.variables["bookCount"] = .number(Double(books.count))
+            self.variables["isLoading"] = .boolean(false)
+
+            // Kick off second call: enrich each book with publisher / pages / larger cover.
+            if !isbnsToEnrich.isEmpty {
+                self.performBibkeysEnrichment(isbns: isbnsToEnrich, generation: generation)
             }
         }
-        Self.currentBookSearchTask = task
-        task.resume()
     }
 
     /// Second Open Library API call: `https://openlibrary.org/api/books?bibkeys=ISBN:…&format=json&jscmd=data`
@@ -2338,52 +2309,43 @@ public final class SwiftRunnerState: ObservableObject {
             URLQueryItem(name: "jscmd", value: "data"),
         ]
         guard let url = comps.url else { return }
-        print("[bibkeys] firing request: \(url)")
 
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
-            Task { @MainActor in
-                guard let self = self else { return }
-                guard generation == Self.bookSearchGeneration else {
-                    print("[bibkeys] stale response — dropping")
-                    return
-                }
-                if let error = error as NSError?, error.code != NSURLErrorCancelled {
-                    print("[bibkeys] network error: \(error.localizedDescription)")
-                    return
-                }
-                guard let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    print("[bibkeys] JSON parse failed")
-                    return
-                }
-                print("[bibkeys] parsed \(json.count) enrichment entries")
-
-                // Merge enrichment into existing books array by ISBN.
-                guard case .array(let existing) = self.variables["books"] ?? .nil else { return }
-                let enriched: [Value] = existing.map { bookVal in
-                    guard case .object(var dict) = bookVal,
-                          case .string(let isbn) = dict["isbn"] ?? .nil,
-                          !isbn.isEmpty,
-                          let entry = json["ISBN:\(isbn)"] as? [String: Any] else {
-                        return bookVal
-                    }
-                    if let publishers = entry["publishers"] as? [[String: Any]],
-                       let name = publishers.first?["name"] as? String {
-                        dict["publisher"] = .string(name)
-                    }
-                    if let pages = entry["number_of_pages"] as? Int {
-                        dict["pages"] = .string("\(pages) pages")
-                    }
-                    if let cover = entry["cover"] as? [String: Any],
-                       let large = (cover["large"] as? String) ?? (cover["medium"] as? String) {
-                        dict["coverURL"] = .string(large)
-                    }
-                    return .object(dict)
-                }
-                self.variables["books"] = .array(enriched)
-                print("[bibkeys] merged enrichment into books")
+        currentBookSearchTask = fetchBookData(url) { [weak self] data, error in
+            guard let self = self else { return }
+            guard generation == self.bookSearchGeneration else {
+                return
             }
+            if let error = error as NSError?, error.code != NSURLErrorCancelled {
+                return
+            }
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+
+            // Merge enrichment into existing books array by ISBN.
+            guard case .array(let existing) = self.variables["books"] ?? .nil else { return }
+            let enriched: [Value] = existing.map { bookVal in
+                guard case .object(var dict) = bookVal,
+                      case .string(let isbn) = dict["isbn"] ?? .nil,
+                      !isbn.isEmpty,
+                      let entry = json["ISBN:\(isbn)"] as? [String: Any] else {
+                    return bookVal
+                }
+                if let publishers = entry["publishers"] as? [[String: Any]],
+                   let name = publishers.first?["name"] as? String {
+                    dict["publisher"] = .string(name)
+                }
+                if let pages = entry["number_of_pages"] as? Int {
+                    dict["pages"] = .string("\(pages) pages")
+                }
+                if let cover = entry["cover"] as? [String: Any],
+                   let large = (cover["large"] as? String) ?? (cover["medium"] as? String) {
+                    dict["coverURL"] = .string(large)
+                }
+                return .object(dict)
+            }
+            self.variables["books"] = .array(enriched)
         }
-        task.resume()
     }
 }

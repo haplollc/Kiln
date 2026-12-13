@@ -2178,21 +2178,7 @@ public final class SwiftParser {
             return .text(title)
 
         case "ProgressView":
-            // ProgressView() — indeterminate spinner
-            // ProgressView("Loading...") — labeled spinner
-            // ProgressView(value: 0.5) — determinate bar
-            // ProgressView(value: 0.5, total: 1.0) — determinate with total
-            if arguments.isEmpty {
-                return .functionCall(name: "ProgressView", arguments: [])
-            }
-            if let valArg = arguments.first(where: { $0.label == "value" }) {
-                // Determinate progress — store as functionCall with args for renderer
-                return .functionCall(name: "ProgressView", arguments: arguments)
-            }
-            if let first = arguments.first?.value, case .literal(.string(let label)) = first {
-                // Labeled spinner
-                return .functionCall(name: "ProgressView", arguments: arguments)
-            }
+            // The renderer distinguishes labeled and determinate progress.
             return .functionCall(name: "ProgressView", arguments: arguments)
 
         case "NavigationStack", "NavigationView":
@@ -2276,10 +2262,6 @@ public final class SwiftParser {
             let end   = parseUnitPointArgument(arguments.first(where: { $0.label == "endPoint"   })?.value) ?? .bottom
             return .linearGradient(colors: colors, startPoint: start, endPoint: end)
 
-        case "Color":
-            // `Color(.systemIndigo)` / `Color(UIColor.blue)` — render as gray fallback.
-            return .literal(.color(.gray))
-
         case "EmptyView":
             return .empty
 
@@ -2289,12 +2271,11 @@ public final class SwiftParser {
             return .hStack(spacing: spacing, alignment: alignment, children: [])
 
         case "Color":
-            // Color(red:green:blue:) or Color("name")
-            // For now, just return a generic color view
+            // Named colors keep their value. Fall back for unsupported initializers.
             if let first = arguments.first?.value, case .literal(.string(let name)) = first {
                 if let c = ColorValue(rawValue: name) { return .literal(.color(c)) }
             }
-            return .literal(.color(.primary))
+            return .literal(.color(.gray))
 
         case "print":
             return .functionCall(name: "print", arguments: arguments)
@@ -3371,7 +3352,7 @@ public final class SwiftParser {
             return .scrollDismissesKeyboard(.interactively)
 
         // Style modifiers — recognized but no visual effect in preview
-        case "textFieldStyle", "buttonStyle", "listStyle", "pickerStyle",
+        case "listStyle", "pickerStyle",
              "toggleStyle", "labelStyle", "menuStyle", "progressViewStyle",
              "tabViewStyle", "scrollViewStyle", "indexViewStyle",
              "datePickerStyle", "gaugeStyle", "groupBoxStyle",
@@ -3385,9 +3366,9 @@ public final class SwiftParser {
              "disableAutocorrection", "autocorrectionDisabled",
              "listRowBackground", "listRowSeparator",
              "listRowInsets", "swipeActions",
-             "searchable", "refreshable",
-             "confirmationDialog", "alert",
-             "sheet", "fullScreenCover", "popover",
+             "searchable",
+             "confirmationDialog",
+             "popover",
              "toolbar", "toolbarBackground", "navigationBarHidden",
              "navigationBarBackButtonHidden", "tabItem",
              "interactiveDismissDisabled",
