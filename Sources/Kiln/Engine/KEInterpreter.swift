@@ -142,7 +142,10 @@ final class KInterpreter {
         case let t as KEThrown: msg = "Uncaught error: \(describe(t.value))"
         default: msg = "\(error)"
         }
-        if seen.insert(msg).inserted { errors.append(msg) }
+        if seen.insert(msg).inserted {
+            errors.append(msg)
+            network.reportRuntimeError(msg)
+        }
     }
 
     func warn(_ message: String) {

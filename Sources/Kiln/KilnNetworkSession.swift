@@ -11,6 +11,10 @@ public final class KilnNetworkSession {
     /// Optional live console for hosts rendering multiple programs at once.
     /// Reviewed programs do not publish into the shared runner.
     public var onConsole: (@MainActor (String) -> Void)?
+    /// First uncaught interpreter error for this render. The callback runs
+    /// after the current view update, and is discarded on cancellation.
+    public var onRuntimeError: (@MainActor (String) -> Void)?
+    private var reportedFailure = false
     private var console = ""
     private var pendingPublish = false
     private var snapshot: KilnSessionData?
@@ -80,6 +84,7 @@ public final class KilnNetworkSession {
         memory.removeAll()
         console = ""
         onConsole = nil
+        onRuntimeError = nil
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
         for wait in waits.values { wait.cancel() }
@@ -89,6 +94,16 @@ public final class KilnNetworkSession {
         for timer in timers.values { timer.invalidate() }
         timers.removeAll()
         client?.invalidateAndCancel()
+    }
+
+    func reportRuntimeError(_ message: String) {
+        guard !stopped, !reportedFailure, onRuntimeError != nil else { return }
+        reportedFailure = true
+        let text = Self.truncate(message, to: 1_024)
+        Task { @MainActor [weak self] in
+            guard let self, !self.stopped else { return }
+            self.onRuntimeError?(text)
+        }
     }
 
     func updateConsole(_ text: String, append: Bool = false) {
