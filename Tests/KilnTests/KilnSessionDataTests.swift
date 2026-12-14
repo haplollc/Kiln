@@ -70,6 +70,53 @@ final class KilnSessionDataTests: XCTestCase {
         XCTAssertEqual(second.1.box("draft")?.value, .string(""))
     }
 
+    func testExplicitTypeSurvivesFirstWriteReopenAndNil() async throws {
+        let code = """
+        import SwiftUI
+        struct ContentView: View {
+            @AppStorage("count") private var count: Int?
+            @AppStorage("ratio") private var ratio: Double?
+            @AppStorage("flag") private var flag: Bool?
+            @AppStorage("nickname") private var nickname: String?
+            @AppStorage("initial") private var initial: Int
+            var body: some View { Text("Sample") }
+        }
+        """
+        var data = KilnSessionData()
+        func mount() throws -> (KilnNetworkSession, KViewStorage) {
+            let client = KilnNetworkSession(data: data, onChange: { data = $0 },
+                onStorageLimit: { XCTFail("Tiny sample should fit") }, approve: { _ in false })
+            let render = try KilnEngine.compile(code, network: client)
+            let storage = KViewStorage()
+            let root = try KilnEngine.rootViews(render.root, render.interp)
+            guard case .custom(let s) = root.first?.kind else { throw CocoaError(.coderInvalidValue) }
+            storage.prepare(s, render.interp)
+            return (client, storage)
+        }
+        let values: [(String, KV)] = [("count", .int(45)), ("ratio", .double(3.5)),
+            ("flag", .bool(true)), ("nickname", .string("Ink")), ("initial", .int(19))]
+        let first = try mount()
+        for (key, value) in values {
+            let box = try XCTUnwrap(first.1.box(key))
+            box.value = value
+            XCTAssertEqual(box.value, value, key)
+        }
+        first.0.cancel()
+        let next = try mount()
+        for (key, value) in values {
+            let box = try XCTUnwrap(next.1.box(key))
+            XCTAssertEqual(box.value, value, key)
+            box.value = .nilValue
+            if key != "initial" { XCTAssertTrue(box.value.isNil) }
+        }
+        XCTAssertEqual(data.values, ["kiln.app.initial": .integer(19)])
+        next.0.cancel()
+        let last = try mount()
+        defer { last.0.cancel() }
+        XCTAssertEqual(try XCTUnwrap(last.1.box("count")).value, .nilValue)
+        XCTAssertEqual(try XCTUnwrap(last.1.box("initial")).value, .int(19))
+    }
+
     func testStorageQuotasAreAtomicAndCorruptSnapshotsAreRejected() async throws {
         var denied = 0
         var stored = KilnSessionData()

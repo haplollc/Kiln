@@ -45,8 +45,20 @@ final class KViewStorage: ObservableObject {
                 } ?? p.name)
                 let preferences = interp.network
                 let fallback = value.fields[p.name] ?? .nilValue
+                let declared = p.type?.name
+                let optional = p.type?.isOptional == true
                 let box = KBox(get: {
                     guard let stored = preferences.preference(key) else { return fallback }
+                    // An empty optional has no example value to infer from.
+                    // Keep its declared type after the first write and when
+                    // restoring a saved value in a fresh interpreter.
+                    switch declared {
+                    case "Int": return (stored as? Int).map(KV.int) ?? fallback
+                    case "Double": return (stored as? Double).map(KV.double) ?? fallback
+                    case "Bool": return (stored as? Bool).map(KV.bool) ?? fallback
+                    case "String": return (stored as? String).map(KV.string) ?? fallback
+                    default: break
+                    }
                     switch fallback {
                     case .int: return .int((stored as? Int) ?? 0)
                     case .double: return .double((stored as? Double) ?? 0)
@@ -59,6 +71,7 @@ final class KViewStorage: ObservableObject {
                     case .double(let d): preferences.setPreference(d, forKey: key)
                     case .bool(let b): preferences.setPreference(b, forKey: key)
                     case .string(let s): preferences.setPreference(s, forKey: key)
+                    case .nilValue where optional: preferences.setPreference(nil, forKey: key)
                     default: break
                     }
                     self?.objectWillChange.send()
