@@ -39,6 +39,36 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertEqual(fresh.savedFields, 0)
     }
 
+    func testActionBeforeLabelAndSystemImageButtonsFollowRenderer() async {
+        let choices = [
+            #"Button { n += 2 } label: { Text("Add tile") }"#,
+            #"Button(action: { n += 2 }) { Text("Add tile") }"#,
+            #"Button("Add tile", systemImage: "plus") { n += 2 }"#,
+            #"Button("Add tile", action: { n += 2 })"#
+        ]
+        for button in choices {
+            let code = source.replacingOccurrences(of: #"Button("Add tile") { n += 2 }"#, with: button)
+            let result = KilnInteraction.run(code, steps: [.number(1), .press("Add tile"), .number(3), .reopen, .number(3)])
+            XCTAssertNil(result.problem, button)
+            XCTAssertEqual(result.passed, 5, button)
+            XCTAssertTrue(result.fullyObserved, button)
+        }
+    }
+
+    func testRootAppearanceRunsOnceAndCanExposeAnUnintendedReset() async {
+        let code = source.replacingOccurrences(of: "\n    }\n}", with: ".padding().onAppear { n = 5 }\n    }\n}")
+        let result = KilnInteraction.run(code, steps: [.number(5), .press("Add tile"), .number(7), .reopen, .number(5)])
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, 5)
+        XCTAssertTrue(result.fullyObserved)
+        let reset = KilnInteraction.run(code, steps: [.press("Add tile"), .reopen, .number(7)])
+        XCTAssertEqual(reset.problem, .mismatch)
+        let nested = source.replacingOccurrences(of: "Text(name)", with: "Text(name).onAppear { n = 5 }")
+        XCTAssertFalse(KilnInteraction.run(nested, steps: []).fullyObserved)
+        let async = code.replacingOccurrences(of: ".onAppear", with: ".task")
+        XCTAssertFalse(KilnInteraction.run(async, steps: []).fullyObserved)
+    }
+
     func testChecksCanDetectAValueThatIsLostAtReopen() async {
         let local = source.replacingOccurrences(of: #"@AppStorage("tiles")"#, with: "@State")
         let report = KilnInteraction.run(local, steps: [.press("Add tile"), .number(3), .reopen, .number(3)])

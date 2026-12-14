@@ -42,7 +42,7 @@ public enum KilnInteraction {
         do {
             var scene = try Scene(code: source, state: state)
             defer { scene.network.cancel() }
-            try scene.render()
+            try scene.open()
             func observe() throws {
                 if state.overflow { throw Problem.limit }
                 if !scene.interpreter.errors.isEmpty { throw Problem.runtime }
@@ -59,7 +59,7 @@ public enum KilnInteraction {
                 case .reopen:
                     scene.network.cancel()
                     scene = try Scene(code: source, state: state)
-                    try scene.render()
+                    try scene.open()
                 case .press(let label):
                     let name = label.lowercased()
                     guard name.utf8.count <= 256 else { throw Problem.limit }
@@ -142,7 +142,20 @@ private extension KilnInteraction {
             }
         }
 
+        private var appearance: KFunction?
+
+        /// Match the initial view and one synchronous root onAppear, both
+        /// at launch and on reopen. Nested and conditional lifecycles depend
+        /// on SwiftUI's view identity, so leave those runs inconclusive.
+        func open() throws {
+            try render()
+            guard complete, let action = appearance else { return }
+            _ = try interpreter.entry { try interpreter.call(action, [], []) }
+            try render()
+        }
+
         func render() throws {
+            appearance = nil
             texts.removeAll(keepingCapacity: true)
             buttons.removeAll(keepingCapacity: true)
             titles.removeAll(keepingCapacity: true)
@@ -152,11 +165,12 @@ private extension KilnInteraction {
             let env = KEnv(parent: interpreter.globalEnv, selfContext: ctx)
             guard let body = instance.type.computed["body"] else { throw Problem.noView }
             let v = try interpreter.entry { try interpreter.runAccessor(body.getter ?? [], env: env, returns: body.type) }
-            for view in KBuiltins.asViews(v, interpreter) { try walk(view, depth: 0) }
+            let views = KBuiltins.asViews(v, interpreter)
+            for view in views { try walk(view, depth: 0, root: views.count == 1) }
             if !interpreter.errors.isEmpty { throw Problem.runtime }
         }
 
-        func walk(_ view: KView, depth: Int) throws {
+        func walk(_ view: KView, depth: Int, root: Bool = false) throws {
             visits += 1
             guard depth < 40, visits <= 180 else { throw Problem.limit }
             switch view.kind {
@@ -167,19 +181,27 @@ private extension KilnInteraction {
                 texts.append(text)
             case .primitive("Button", let args, let labels, _):
                 guard args.count == labels.count else { throw Problem.unsupported }
-                var title = args.first.map { interpreter.describe($0) } ?? ""
+                var title = ""
+                if let first = args.first, labels[0] == nil, case .string(let text) = first {
+                    title = text
+                }
+                // Match KRenderer.button. The first trailing closure can
+                // be the action even when no string argument precedes it.
+                let explicit = labels.firstIndex(where: { $0 == "action" })
+                let unlabeled = args.indices.filter { i in
+                    if case .function = args[i] { return labels[i] == nil }
+                    return false
+                }
+                let actionIndex = explicit ?? unlabeled.first
                 var action: KFunction?
-                for (i, value) in args.enumerated() {
-                    guard case .function(let f) = value else { continue }
-                    if labels[i] == "action" || (i == 1 && labels[i] == nil && action == nil) {
-                        action = f
-                    } else if labels[i] == "label" || action != nil {
-                        let count = texts.count
-                        let nested = try interpreter.entry { try interpreter.callBuilder(f, []) }
-                        for label in nested { try walk(label, depth: depth + 1) }
-                        title = texts.dropFirst(count).first ?? ""
-                        texts.removeLast(texts.count - count)
-                    }
+                if let i = actionIndex, case .function(let fn) = args[i] { action = fn }
+                if title.isEmpty, let i = labels.firstIndex(where: { $0 == "label" })
+                    ?? unlabeled.first(where: { $0 != actionIndex }), case .function(let label) = args[i] {
+                    let count = texts.count
+                    let nested = try interpreter.entry { try interpreter.callBuilder(label, []) }
+                    for view in nested { try walk(view, depth: depth + 1) }
+                    title = texts.dropFirst(count).first ?? ""
+                    texts.removeLast(texts.count - count)
                 }
                 if let action, !title.isEmpty, title.utf8.count <= 256 {
                     titles.append(title)
@@ -198,11 +220,14 @@ private extension KilnInteraction {
                     for child in children { try walk(child, depth: depth + 1) }
                 }
             case .modified(let base, let modifier):
-                if KProbe.actionModifiers.contains(modifier.name) ||
-                    ["disabled", "hidden", "sheet", "alert", "overlay", "fullScreenCover"].contains(modifier.name) {
+                if modifier.name == "onAppear", root, appearance == nil,
+                   case .function(let fn)? = modifier.arg("perform") ?? modifier.args.last {
+                    appearance = fn
+                } else if KProbe.actionModifiers.contains(modifier.name) ||
+                    ["disabled", "hidden", "sheet", "alert", "overlay", "fullScreenCover", "allowsHitTesting", "onDisappear"].contains(modifier.name) {
                     complete = false
                 }
-                try walk(base, depth: depth + 1)
+                try walk(base, depth: depth + 1, root: root)
             case .group(let children), .conditional(_, let children), .switchBranch(_, let children):
                 for child in children { try walk(child, depth: depth + 1) }
             default: complete = false
