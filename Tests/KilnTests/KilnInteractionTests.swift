@@ -69,6 +69,41 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertFalse(KilnInteraction.run(async, steps: []).fullyObserved)
     }
 
+    func testDisabledButtonStopsAtTheBoundAndRemembersIt() async {
+        let code = source.replacingOccurrences(of: "n += 2 }", with: "n += 2 }.disabled(n >= 3)")
+        let result = KilnInteraction.run(code, steps: [.press("Add tile"), .number(3), .press("Add tile"),
+            .number(3), .reopen, .press("Add tile"), .number(3)])
+        XCTAssertTrue(result.fullyObserved)
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, 7)
+        XCTAssertEqual(result.disabledButtons, ["Add tile"])
+        XCTAssertEqual(result.ignoredPresses, 2)
+        let wrong = KilnInteraction.run(code, steps: [.press("Add tile"), .press("Add tile"), .number(5)])
+        XCTAssertEqual(wrong.problem, .mismatch)
+    }
+
+    func testParentBlocksInputEvenWhenChildIsEnabled() async {
+        let view = source.replacingOccurrences(of: "n += 2 }", with: "n += 2 }.disabled(false)")
+        for modifier in [".disabled(true)", ".allowsHitTesting(false)"] {
+            let code = view.replacingOccurrences(of: "\n    }\n}", with: modifier + "\n    }\n}")
+            let result = KilnInteraction.run(code, steps: [.press("Add tile"), .number(1), .type("Hidden", field: 0)])
+            XCTAssertEqual(result.problem, .disabledControl)
+            XCTAssertEqual(result.ignoredPresses, 1)
+            XCTAssertEqual(result.passed, 2)
+            XCTAssertTrue(result.fullyObserved)
+            XCTAssertEqual(result.disabledButtons, ["Add tile", "Keep"])
+            XCTAssertEqual(result.savedFields, 0)
+        }
+    }
+
+    func testDisabledFieldsKeepTheirIndexAndCanBecomeEnabled() async {
+        let code = source.replacingOccurrences(of: "text: $draft)", with: "text: $draft).disabled(n == 1)")
+        XCTAssertEqual(KilnInteraction.run(code, steps: [.type("No", field: 0)]).problem, .disabledControl)
+        let allowed = KilnInteraction.run(code, steps: [.press("Add tile"), .type("Yes", field: 0), .expect("Yes")])
+        XCTAssertNil(allowed.problem)
+        XCTAssertTrue(allowed.fullyObserved)
+    }
+
     func testChecksCanDetectAValueThatIsLostAtReopen() async {
         let local = source.replacingOccurrences(of: #"@AppStorage("tiles")"#, with: "@State")
         let report = KilnInteraction.run(local, steps: [.press("Add tile"), .number(3), .reopen, .number(3)])

@@ -14,7 +14,7 @@ public enum KilnInteraction {
     }
 
     public enum Problem: Error, Equatable, Sendable {
-        case noView, missingControl, ambiguousControl, mismatch, limit, runtime, unsupported
+        case noView, missingControl, ambiguousControl, disabledControl, mismatch, limit, runtime, unsupported
     }
 
     public struct Result: Sendable {
@@ -22,6 +22,10 @@ public enum KilnInteraction {
         public internal(set) var problem: Problem?
         public internal(set) var text: [String] = []
         public internal(set) var buttons: [String] = []
+        /// A tap on a visible, disabled button leaves the view unchanged.
+        /// Follow a press with a state assertion to check its intended effect.
+        public internal(set) var ignoredPresses = 0
+        public internal(set) var disabledButtons: [String] = []
         public internal(set) var fields: Int = 0
         public internal(set) var savedFields: Int = 0
         public internal(set) var fullyObserved = true
@@ -49,6 +53,7 @@ public enum KilnInteraction {
                 result.text = scene.texts
                 result.fields = scene.fields.count
                 result.buttons = scene.titles
+                result.disabledButtons = scene.disabledTitles
                 result.savedFields = state.data.values.count
                 result.fullyObserved = result.fullyObserved && scene.complete
             }
@@ -64,14 +69,20 @@ public enum KilnInteraction {
                     let name = label.lowercased()
                     guard name.utf8.count <= 256 else { throw Problem.limit }
                     guard let actions = scene.buttons[name] else { throw Problem.missingControl }
-                    guard actions.count == 1, let action = actions.first else { throw Problem.ambiguousControl }
+                    guard actions.count == 1, let control = actions.first else { throw Problem.ambiguousControl }
+                    guard control.enabled else {
+                        result.ignoredPresses += 1
+                        break
+                    }
+                    let action = control.action
                     let interpreter = scene.interpreter
                     _ = try interpreter.entry { try interpreter.call(action, [], []) }
                     try scene.render()
                 case .type(let value, let index):
                     guard value.utf8.count <= 512 else { throw Problem.limit }
                     guard scene.fields.indices.contains(index) else { throw Problem.missingControl }
-                    scene.fields[index].set(.string(value))
+                    guard scene.fields[index].enabled else { throw Problem.disabledControl }
+                    scene.fields[index].binding.set(.string(value))
                     try scene.render()
                 case .expect(let value), .absent(let value):
                     guard !value.isEmpty && value.utf8.count <= 256 else { throw Problem.limit }
@@ -116,9 +127,10 @@ private extension KilnInteraction {
         let storage = KViewStorage()
         let network: KilnNetworkSession
         var texts: [String] = []
-        var buttons: [String: [KFunction]] = [:]
+        var buttons: [String: [(action: KFunction, enabled: Bool)]] = [:]
+        var disabledTitles: [String] = []
         var titles: [String] = []
-        var fields: [KBinding] = []
+        var fields: [(binding: KBinding, enabled: Bool)] = []
         var complete = true
         private var visits = 0
 
@@ -159,6 +171,7 @@ private extension KilnInteraction {
             texts.removeAll(keepingCapacity: true)
             buttons.removeAll(keepingCapacity: true)
             titles.removeAll(keepingCapacity: true)
+            disabledTitles.removeAll(keepingCapacity: true)
             fields.removeAll(keepingCapacity: true)
             visits = 0
             let ctx = KSelfContext(type: instance.type, location: .box(KBox(.structV(instance))), storage: storage)
@@ -170,7 +183,7 @@ private extension KilnInteraction {
             if !interpreter.errors.isEmpty { throw Problem.runtime }
         }
 
-        func walk(_ view: KView, depth: Int, root: Bool = false) throws {
+        func walk(_ view: KView, depth: Int, root: Bool = false, enabled: Bool = true) throws {
             visits += 1
             guard depth < 40, visits <= 180 else { throw Problem.limit }
             switch view.kind {
@@ -199,37 +212,44 @@ private extension KilnInteraction {
                     ?? unlabeled.first(where: { $0 != actionIndex }), case .function(let label) = args[i] {
                     let count = texts.count
                     let nested = try interpreter.entry { try interpreter.callBuilder(label, []) }
-                    for view in nested { try walk(view, depth: depth + 1) }
+                    for view in nested { try walk(view, depth: depth + 1, enabled: enabled) }
                     title = texts.dropFirst(count).first ?? ""
                     texts.removeLast(texts.count - count)
                 }
                 if let action, !title.isEmpty, title.utf8.count <= 256 {
                     titles.append(title)
-                    buttons[title.lowercased(), default: []].append(action)
+                    if !enabled { disabledTitles.append(title) }
+                    buttons[title.lowercased(), default: []].append((action, enabled))
                 } else {
                     complete = false
                 }
             case .primitive("TextField", let args, _, _), .primitive("TextEditor", let args, _, _):
-                for case .binding(let b) in args { fields.append(b) }
+                for case .binding(let b) in args { fields.append((b, enabled)) }
             case .primitive(let name, let args, _, _):
                 if ["Spacer", "Divider", "EmptyView", "Image"].contains(name) { return }
                 guard ["VStack", "HStack", "ZStack", "ScrollView", "Group", "Form", "Section", "NavigationStack",
                        "NavigationView", "List", "LazyVStack"].contains(name) else { complete = false; return }
                 for case .function(let f) in args {
                     let children = try interpreter.entry { try interpreter.callBuilder(f, []) }
-                    for child in children { try walk(child, depth: depth + 1) }
+                    for child in children { try walk(child, depth: depth + 1, enabled: enabled) }
                 }
             case .modified(let base, let modifier):
-                if modifier.name == "onAppear", root, appearance == nil,
+                // An ancestor can disable every descendant. A child cannot
+                // opt back in. Resolve the expression anew after each event.
+                var acceptsInput = enabled
+                if modifier.name == "disabled" || modifier.name == "allowsHitTesting" {
+                    let value = modifier.first.map { interpreter.truthy($0) } ?? true
+                    acceptsInput = enabled && (modifier.name == "disabled" ? !value : value)
+                } else if modifier.name == "onAppear", root, appearance == nil,
                    case .function(let fn)? = modifier.arg("perform") ?? modifier.args.last {
                     appearance = fn
                 } else if KProbe.actionModifiers.contains(modifier.name) ||
-                    ["disabled", "hidden", "sheet", "alert", "overlay", "fullScreenCover", "allowsHitTesting", "onDisappear"].contains(modifier.name) {
+                    ["hidden", "sheet", "alert", "overlay", "fullScreenCover", "onDisappear"].contains(modifier.name) {
                     complete = false
                 }
-                try walk(base, depth: depth + 1, root: root)
+                try walk(base, depth: depth + 1, root: root, enabled: acceptsInput)
             case .group(let children), .conditional(_, let children), .switchBranch(_, let children):
-                for child in children { try walk(child, depth: depth + 1) }
+                for child in children { try walk(child, depth: depth + 1, enabled: enabled) }
             default: complete = false
             }
         }
