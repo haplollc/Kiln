@@ -13,6 +13,9 @@ public final class KilnNetworkSession {
     public var onConsole: (@MainActor (String) -> Void)?
     private var console = ""
     private var pendingPublish = false
+    private var snapshot: KilnSessionData?
+    private var didChange: (@MainActor (KilnSessionData) -> Void)?
+    private var refused: (@MainActor () -> Void)?
     private var memory: [String: Any] = [:]
     var isReviewed: Bool { review != nil }
     private let transport: Transport
@@ -28,6 +31,18 @@ public final class KilnNetworkSession {
     /// saved credentials, redirects or a persistent response cache.
     public convenience init(approve: @escaping Approval) {
         self.init(review: approve)
+    }
+
+    /// Only hosts opting into storage can restore an isolated snapshot. Approval
+    /// is required just as in the ordinary, ephemeral reviewed session.
+    public convenience init(data: KilnSessionData,
+                            onChange: @escaping @MainActor (KilnSessionData) -> Void,
+                            onStorageLimit: @escaping @MainActor () -> Void,
+                            approve: @escaping Approval) {
+        self.init(review: approve)
+        snapshot = data
+        didChange = onChange
+        refused = onStorageLimit
     }
 
     convenience init() { self.init(review: nil) }
@@ -59,6 +74,9 @@ public final class KilnNetworkSession {
     /// queued actions from this session no longer have access to its views.
     public func cancel() {
         stopped = true
+        snapshot = nil
+        didChange = nil
+        refused = nil
         memory.removeAll()
         console = ""
         onConsole = nil
@@ -97,15 +115,25 @@ public final class KilnNetworkSession {
         return String(decoding: text.utf8.prefix(max(0, bytes - 3)), as: UTF8.self)
     }
 
-    // Only the standalone API persists values. Reviewed runs have a small
-    // private dictionary with a single owner and no disk writes.
+    // Reviewed runs default to an ephemeral dictionary. An opting-in host
+    // can persist its own snapshots, without access to native defaults.
     func preference(_ key: String) -> Any? {
         if stopped { return nil }
+        if let snapshot { return snapshot.values[key]?.raw }
         return isReviewed ? memory[key] : UserDefaults.standard.object(forKey: key)
     }
 
     func setPreference(_ value: Any?, forKey key: String) {
-        guard !stopped, key.utf8.count <= 1024 else { return }
+        guard !stopped else { return }
+        if let update = snapshot?.set(value, key: key) {
+            switch update {
+            case .accepted: if let snapshot { didChange?(snapshot) }
+            case .refused: refused?()
+            case .unchanged: break
+            }
+            return
+        }
+        guard key.utf8.count <= 1024 else { return }
         if let text = value as? String, text.utf8.count > 16_384 { return }
         if isReviewed {
             guard value == nil || memory.count < 128 || memory[key] != nil else { return }

@@ -125,6 +125,25 @@ A reviewed session requires HTTPS on port 443, limits methods to GET, HEAD and P
 
 These controls cover the interpreter's own request methods. Handle system links using the host's `openURL` environment action and audit any bridges registered by the host. This interpreter is a subset of Swift and does not provide process isolation. Keep credentials and privileged operations in native code.
 
+### Saving a reviewed program
+
+Keep one `KilnSessionData` snapshot per project. The host supplies it when the program starts. Use `onChange` to coalesce writes, persist the snapshot with the project, and surface save failures. A later run sees only the data the host provides. Cancellation stops subsequent reads and writes. Validation uses a separate disposable session.
+
+```swift
+@MainActor
+func reviewedProject(_ source: String, saved: KilnSessionData,
+                     persist: @escaping @MainActor (KilnSessionData) -> Void,
+                     full: @escaping @MainActor () -> Void,
+                     approve: @escaping KilnNetworkSession.Approval) -> (KilnResult, KilnNetworkSession)? {
+    guard Kiln.validateIsolated(source)?.isValid == true else { return nil }
+    let session = KilnNetworkSession(data: saved, onChange: persist,
+                                     onStorageLimit: full, approve: approve)
+    return (Kiln.run(source, network: session), session)
+}
+```
+
+The snapshot holds at most 128 string, integer, finite decimal or Boolean fields and 128 KiB of keys and values. Each string is limited to 64 KiB. The format is Codable. The host handles file protection, deletion and rollback. Prefer `@AppStorage` for remembered fields and `@State` for uncommitted drafts. Keep secrets outside this data. Any later edition of the project that receives the snapshot can read it.
+
 ## What Kiln runs
 
 **Swift.** Structs as values (copies, `mutating`, memberwise and custom `init`s, `didSet`), classes as references (`ObservableObject` with `@Published`, `@Observable`), enums with raw values, payloads, `CaseIterable` and methods, closures that capture by reference, `switch` with patterns, ranges, tuples and `where`, `if let` / `guard let` / `while let`, optionals with `?.` and `??`, `defer`, `do` / `catch` / `throw`, extensions on your types and on built-in ones, and `Int` and `Double` kept apart. Runaway loops and runaway recursion are stopped and reported; they never hang the app.

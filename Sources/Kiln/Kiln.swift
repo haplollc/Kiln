@@ -114,6 +114,15 @@ public enum Kiln {
         return SwiftRunner.shared.probe(code, ticks: ticks, fuel: fuel)
     }
 
+    /// Probe an app with no host state, network or persistent writes. A nil
+    /// result means the requested dialect has no isolated probe. Never fall
+    /// back to the shared runner when validating saved user programs.
+    @MainActor
+    public static func validateIsolated(_ code: String, ticks: Int = 1, fuel: Int = 140_000) -> KilnValidation? {
+        guard engine != .legacy else { return nil }
+        return KilnEngine.validate(code, ticks: ticks, fuel: fuel)
+    }
+
     /// The Swift a chat reply contains, ready to run: every ```swift block in
     /// order, joined. Models often split one app across blocks (the model type in
     /// one, the view in the next); a later block that redeclares a type replaces
