@@ -1,0 +1,212 @@
+import Foundation
+
+/// A short, synchronous exercise against a fresh in-memory document. The
+/// program receives no host values and all requests are declined. Unsupported
+/// controls are inconclusive. A run never mounts a second view on screen.
+public enum KilnInteraction {
+    public enum Step: Sendable {
+        case press(String)
+        case type(String, field: Int)
+        case reopen
+        case expect(String)
+        case absent(String)
+        case number(Double)
+    }
+
+    public enum Problem: Error, Equatable, Sendable {
+        case noView, missingControl, ambiguousControl, mismatch, limit, runtime, unsupported
+    }
+
+    public struct Result: Sendable {
+        public internal(set) var passed = 0
+        public internal(set) var problem: Problem?
+        public internal(set) var text: [String] = []
+        public internal(set) var buttons: [String] = []
+        public internal(set) var fields: Int = 0
+        public internal(set) var savedFields: Int = 0
+        public internal(set) var fullyObserved = true
+    }
+
+    @MainActor
+    public static func run(_ source: String, steps: [Step]) -> Result {
+        var result = Result()
+        guard !source.isEmpty, source.utf8.count <= 32_768, steps.count <= 32 else {
+            result.problem = .limit
+            return result
+        }
+        guard Kiln.engine != .legacy, !KilnEngine.isLegacyDialect(source) else {
+            result.problem = .unsupported
+            return result
+        }
+        let state = Snapshot()
+        do {
+            var scene = try Scene(code: source, state: state)
+            defer { scene.network.cancel() }
+            try scene.render()
+            func observe() throws {
+                if state.overflow { throw Problem.limit }
+                if !scene.interpreter.errors.isEmpty { throw Problem.runtime }
+                result.text = scene.texts
+                result.fields = scene.fields.count
+                result.buttons = scene.titles
+                result.savedFields = state.data.values.count
+                result.fullyObserved = result.fullyObserved && scene.complete
+            }
+            try observe()
+            for step in steps {
+                guard !Task.isCancelled else { throw Problem.limit }
+                switch step {
+                case .reopen:
+                    scene.network.cancel()
+                    scene = try Scene(code: source, state: state)
+                    try scene.render()
+                case .press(let label):
+                    let name = label.lowercased()
+                    guard name.utf8.count <= 256 else { throw Problem.limit }
+                    guard let actions = scene.buttons[name] else { throw Problem.missingControl }
+                    guard actions.count == 1, let action = actions.first else { throw Problem.ambiguousControl }
+                    let interpreter = scene.interpreter
+                    _ = try interpreter.entry { try interpreter.call(action, [], []) }
+                    try scene.render()
+                case .type(let value, let index):
+                    guard value.utf8.count <= 512 else { throw Problem.limit }
+                    guard scene.fields.indices.contains(index) else { throw Problem.missingControl }
+                    scene.fields[index].set(.string(value))
+                    try scene.render()
+                case .expect(let value), .absent(let value):
+                    guard !value.isEmpty && value.utf8.count <= 256 else { throw Problem.limit }
+                    let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: value) + #"\b"#
+                    let present = result.text.contains { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
+                    if case .expect = step {
+                        if !present { throw result.fullyObserved ? Problem.mismatch : Problem.unsupported }
+                    } else {
+                        if present { throw Problem.mismatch }
+                        if !result.fullyObserved { throw Problem.unsupported }
+                    }
+                case .number(let value):
+                    let found = result.text.contains { text in
+                        text.replacingOccurrences(of: ",", with: "")
+                            .split { !$0.isNumber && $0 != "." && $0 != "-" }.compactMap { Double($0) }.contains(value)
+                    }
+                    if !found { throw result.fullyObserved ? Problem.mismatch : Problem.unsupported }
+                }
+                try observe()
+                result.passed += 1
+            }
+        } catch let problem as Problem {
+            result.problem = problem
+        } catch {
+            result.problem = .runtime
+        }
+        return result
+    }
+}
+
+private extension KilnInteraction {
+    @MainActor
+    final class Snapshot {
+        var data = KilnSessionData()
+        var overflow = false
+    }
+
+    @MainActor
+    final class Scene {
+        let interpreter: KInterpreter
+        let instance: KStructValue
+        let storage = KViewStorage()
+        let network: KilnNetworkSession
+        var texts: [String] = []
+        var buttons: [String: [KFunction]] = [:]
+        var titles: [String] = []
+        var fields: [KBinding] = []
+        var complete = true
+        private var visits = 0
+
+        init(code: String, state: Snapshot) throws {
+            let client = KilnNetworkSession(data: state.data, onChange: { state.data = $0 },
+                onStorageLimit: { state.overflow = true }, approve: { _ in false })
+            do {
+                let compiled = try KilnEngine.compile(code, network: client)
+                let interp = compiled.interp
+                interp.budget = 40_000
+                guard case .view(let t) = compiled.root,
+                      case .structV(let s) = try interp.entry({ try interp.instantiate(t, args: [], labels: [], line: 0) })
+                else { throw Problem.noView }
+                network = client
+                interpreter = interp
+                instance = s
+                storage.prepare(s, interp)
+            } catch {
+                client.cancel()
+                throw error
+            }
+        }
+
+        func render() throws {
+            texts.removeAll(keepingCapacity: true)
+            buttons.removeAll(keepingCapacity: true)
+            titles.removeAll(keepingCapacity: true)
+            fields.removeAll(keepingCapacity: true)
+            visits = 0
+            let ctx = KSelfContext(type: instance.type, location: .box(KBox(.structV(instance))), storage: storage)
+            let env = KEnv(parent: interpreter.globalEnv, selfContext: ctx)
+            guard let body = instance.type.computed["body"] else { throw Problem.noView }
+            let v = try interpreter.entry { try interpreter.runAccessor(body.getter ?? [], env: env, returns: body.type) }
+            for view in KBuiltins.asViews(v, interpreter) { try walk(view, depth: 0) }
+            if !interpreter.errors.isEmpty { throw Problem.runtime }
+        }
+
+        func walk(_ view: KView, depth: Int) throws {
+            visits += 1
+            guard depth < 40, visits <= 180 else { throw Problem.limit }
+            switch view.kind {
+            case .primitive("Text", let args, _, _):
+                guard texts.count < 80 else { throw Problem.limit }
+                let text = args.first.map { interpreter.describe($0) } ?? ""
+                guard text.utf8.count <= 1024 else { throw Problem.limit }
+                texts.append(text)
+            case .primitive("Button", let args, let labels, _):
+                guard args.count == labels.count else { throw Problem.unsupported }
+                var title = args.first.map { interpreter.describe($0) } ?? ""
+                var action: KFunction?
+                for (i, value) in args.enumerated() {
+                    guard case .function(let f) = value else { continue }
+                    if labels[i] == "action" || (i == 1 && labels[i] == nil && action == nil) {
+                        action = f
+                    } else if labels[i] == "label" || action != nil {
+                        let count = texts.count
+                        let nested = try interpreter.entry { try interpreter.callBuilder(f, []) }
+                        for label in nested { try walk(label, depth: depth + 1) }
+                        title = texts.dropFirst(count).first ?? ""
+                        texts.removeLast(texts.count - count)
+                    }
+                }
+                if let action, !title.isEmpty, title.utf8.count <= 256 {
+                    titles.append(title)
+                    buttons[title.lowercased(), default: []].append(action)
+                } else {
+                    complete = false
+                }
+            case .primitive("TextField", let args, _, _), .primitive("TextEditor", let args, _, _):
+                for case .binding(let b) in args { fields.append(b) }
+            case .primitive(let name, let args, _, _):
+                if ["Spacer", "Divider", "EmptyView", "Image"].contains(name) { return }
+                guard ["VStack", "HStack", "ZStack", "ScrollView", "Group", "Form", "Section", "NavigationStack",
+                       "NavigationView", "List", "LazyVStack"].contains(name) else { complete = false; return }
+                for case .function(let f) in args {
+                    let children = try interpreter.entry { try interpreter.callBuilder(f, []) }
+                    for child in children { try walk(child, depth: depth + 1) }
+                }
+            case .modified(let base, let modifier):
+                if KProbe.actionModifiers.contains(modifier.name) ||
+                    ["disabled", "hidden", "sheet", "alert", "overlay", "fullScreenCover"].contains(modifier.name) {
+                    complete = false
+                }
+                try walk(base, depth: depth + 1)
+            case .group(let children), .conditional(_, let children), .switchBranch(_, let children):
+                for child in children { try walk(child, depth: depth + 1) }
+            default: complete = false
+            }
+        }
+    }
+}

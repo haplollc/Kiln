@@ -144,6 +144,22 @@ func reviewedProject(_ source: String, saved: KilnSessionData,
 
 The snapshot holds at most 128 string, integer, finite decimal or Boolean fields and 128 KiB of keys and values. Each string is limited to 64 KiB. The format is Codable. The host handles file protection, deletion and rollback. Prefer `@AppStorage` for remembered fields and `@State` for uncommitted drafts. Keep secrets outside this data. Any later edition of the project that receives the snapshot can read it.
 
+### Check simple interactions
+
+Use `KilnInteraction.run` for a short synchronous check of the current interpreter. A new check has no project data and declines network requests. The `reopen` step rebuilds the program with only the disposable stored fields from that check.
+
+```swift
+@MainActor
+func checksCounter(_ source: String) -> Bool {
+    let result = KilnInteraction.run(source, steps: [
+        .number(0), .press("Add tile"), .number(2), .reopen, .number(2)
+    ])
+    return result.problem == nil && result.fullyObserved
+}
+```
+
+Use unique button titles and zero-based text field positions. The driver checks a limited set of controls with a maximum of 32 steps. Treat an unsupported view, an incomplete observation or an ambiguous control as inconclusive. Follow up with a UI test for layout, gestures, timers, asynchronous requests or accessibility.
+
 ## What Kiln runs
 
 **Swift.** Structs as values (copies, `mutating`, memberwise and custom `init`s, `didSet`), classes as references (`ObservableObject` with `@Published`, `@Observable`), enums with raw values, payloads, `CaseIterable` and methods, closures that capture by reference, `switch` with patterns, ranges, tuples and `where`, `if let` / `guard let` / `while let`, optionals with `?.` and `??`, `defer`, `do` / `catch` / `throw`, extensions on your types and on built-in ones, and `Int` and `Double` kept apart. Runaway loops and runaway recursion are stopped and reported; they never hang the app.
