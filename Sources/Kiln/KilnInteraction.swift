@@ -335,18 +335,32 @@ private extension KilnInteraction {
                 pickers[pickers.count - 1].tags = tags
             case .primitive("Toggle", let args, let labels, _):
                 let a = KArgs(args: args, labels: labels)
-                if case .binding(let b)? = a["isOn"] { toggles.append((b, enabled)) }
-                complete = false
+                guard case .binding(let b)? = a["isOn"] else { complete = false; return }
+                toggles.append((b, enabled))
+                // KRenderer shows the literal title beside a regular switch.
+                // Unknown builder labels remain inconclusive for absence tests.
+                guard case .string(let title)? = a.first else { complete = false; return }
+                guard texts.count < 80, title.utf8.count <= 1024 else { throw Problem.limit }
+                texts.append(title)
             case .primitive("Slider", let args, let labels, _):
                 let a = KArgs(args: args, labels: labels)
                 if case .binding(let b)? = a["value"], let slider = KSliderRange(a) {
+                    // The supported native slider renders the bound track
+                    // alone. Invalid ranges and custom closures cannot be
+                    // exercised as plain controls.
                     sliders.append((b, enabled, slider))
-                }
-                complete = false
+                    if a.lastFunction != nil { complete = false }
+                } else { complete = false }
             case .primitive("TextField", let args, _, _), .primitive("TextEditor", let args, _, _):
                 for case .binding(let b) in args { fields.append((b, enabled)) }
             case .primitive(let name, let args, _, _):
-                if ["Spacer", "Divider", "EmptyView", "Image"].contains(name) { return }
+                // These primitives draw, but cannot contribute text or
+                // controls by themselves. A gesture or overlay around a
+                // shape is still handled by the modified-view branch.
+                if ["Spacer", "Divider", "EmptyView", "Image", "Color", "Circle", "Ellipse",
+                    "Rectangle", "RoundedRectangle", "UnevenRoundedRectangle", "Capsule",
+                    "ContainerRelativeShape", "LinearGradient", "RadialGradient",
+                    "AngularGradient", "EllipticalGradient"].contains(name) { return }
                 guard ["VStack", "HStack", "ZStack", "ScrollView", "Group", "Form", "Section", "NavigationStack",
                        "NavigationView", "List", "LazyVStack", "LazyHStack", "LazyVGrid", "LazyHGrid",
                        "Grid", "GridRow", "GroupBox"].contains(name) else { complete = false; return }
@@ -364,6 +378,11 @@ private extension KilnInteraction {
                 } else if modifier.name == "onAppear", root, appearance == nil,
                    case .function(let fn)? = modifier.arg("perform") ?? modifier.args.last {
                     appearance = fn
+                } else if modifier.name == "background", modifier.args.contains(where: {
+                    if case .function = $0 { return true }
+                    return false
+                }) {
+                    complete = false
                 } else if KProbe.actionModifiers.contains(modifier.name) ||
                     ["hidden", "sheet", "alert", "overlay", "fullScreenCover", "onDisappear"].contains(modifier.name) {
                     complete = false

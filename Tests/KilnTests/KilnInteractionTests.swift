@@ -216,6 +216,29 @@ final class KilnInteractionTests: XCTestCase {
         }
     }
 
+    func testDecorativeShapeDoesNotHideToggleOutputButCustomLayersRemainUnobserved() async {
+        let light = #"""
+        import SwiftUI
+        struct ContentView: View {
+            @State private var active = false
+            var body: some View {
+                VStack {
+                    Circle().fill(active ? Color.orange : Color.gray)
+                    Text(active ? "Busy" : "Ready")
+                    Toggle("Availability", isOn: $active)
+                }
+            }
+        }
+        """#
+        let result = KilnInteraction.run(light, steps: [.expect("Ready"), .toggle(0), .absent("Ready"), .expect("Busy")])
+        XCTAssertEqual(result.passed, 4)
+        XCTAssertTrue(result.fullyObserved)
+        for name in ["background", "overlay"] {
+            let layered = light.replacingOccurrences(of: "Circle()", with: "Circle().\(name) { Text(\"Ghost\") }")
+            XCTAssertEqual(KilnInteraction.run(layered, steps: [.absent("Ghost")]).problem, .unsupported)
+        }
+    }
+
     func testUnknownContainersDoNotPassNegativeAssertions() async {
         let unknown = source.replacingOccurrences(of: "VStack {", with: "TabView {")
         let check = KilnInteraction.run(unknown, steps: [.absent("Winter")])
@@ -299,6 +322,17 @@ final class KilnInteractionTests: XCTestCase {
         ])
         XCTAssertEqual(run.passed, 7)
         XCTAssertEqual(run.problem, .disabledControl)
+        let exact = KilnInteraction.run(code, steps: [
+            .expect("Editable"), .expect("Edit"), .absent("Locked"), .moveSlider(25, index: 0),
+            .toggle(0), .expect("Locked"), .absent("Edit"), .number(25), .reopen, .number(25)
+        ])
+        XCTAssertEqual(exact.passed, 10)
+        XCTAssertTrue(exact.fullyObserved)
+        let custom = code.replacingOccurrences(of: #"Toggle("Editable", isOn: $enabled)"#,
+                                               with: #"Toggle(isOn: $enabled) { Text("Advanced") }"#)
+        let unknown = KilnInteraction.run(custom, steps: [.absent("Advanced")])
+        XCTAssertFalse(unknown.fullyObserved)
+        XCTAssertEqual(unknown.problem, .unsupported)
         for edit in ["-1", "0", "0.0000001", "101"] {
             let bad = code.replacingOccurrences(of: "step: 5", with: "step: " + edit)
             XCTAssertEqual(KilnInteraction.run(bad, steps: [.moveSlider(2, index: 0)]).problem, .missingControl)
