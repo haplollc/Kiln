@@ -65,7 +65,9 @@ extension KInterpreter {
             case "-":
                 let v = try eval(x, env, expected)
                 switch v {
-                case .int(let i): return .int(-i)
+                case .int(let i):
+                    guard i != Int.min else { throw fail("Cannot negate the minimum integer") }
+                    return .int(-i)
                 case .double(let d): return .double(-d)
                 default: throw fail("Can't negate \(describe(v))")
                 }
@@ -171,7 +173,7 @@ extension KInterpreter {
                 guard let first = args.first else { continue }
                 let v = try eval(first.value, env)
                 if let spec = args.first(where: { $0.label == "specifier" }) {
-                    s += KBuiltins.format(try eval(spec.value, env).asString ?? "%@", [v], self)
+                    s += try KBuiltins.format(try eval(spec.value, env).asString ?? "%@", [v], self)
                 } else if let fmt = args.first(where: { $0.label == "format" }) {
                     s += KBuiltins.formatted(v, try eval(fmt.value, env), self)
                 } else if args.contains(where: { $0.label == "style" }), case .native(.date(let d)) = v {
@@ -370,7 +372,7 @@ extension KInterpreter {
                                          b.set(box.value)
                                      }))
         case .tuple(let vals, let labels):
-            if let i = Int(name), i < vals.count { return vals[i] }
+            if let i = Int(name), vals.indices.contains(i) { return vals[i] }
             if let i = labels.firstIndex(of: name), i < vals.count { return vals[i] }
             if name == "key", vals.count == 2 { return vals[0] }
             if name == "value", vals.count == 2 { return vals[1] }
@@ -411,7 +413,10 @@ extension KInterpreter {
             if case .range(let lo, let hi, let closed) = first {
                 let l = lo.asInt ?? 0
                 var h = hi.asInt ?? (a.count - 1)
-                if !closed && !hi.isNil { h -= 1 }
+                if !closed && !hi.isNil {
+                    guard h >= 0 else { throw fail("Range out of bounds", line) }
+                    h -= 1
+                }
                 guard l >= 0, h < a.count, l <= h + 1 else { throw fail("Range out of bounds", line) }
                 return .array(l > h ? [] : Array(a[l...h]))
             }
@@ -429,7 +434,10 @@ extension KInterpreter {
                 let chars = Array(s)
                 let l = lo.asInt ?? 0
                 var h = hi.asInt ?? (chars.count - 1)
-                if !closed && !hi.isNil { h -= 1 }
+                if !closed && !hi.isNil {
+                    guard h >= 0 else { throw fail("Range out of bounds", line) }
+                    h -= 1
+                }
                 guard l >= 0, h < chars.count, l <= h + 1 else { throw fail("Range out of bounds", line) }
                 return .string(l > h ? "" : String(chars[l...h]))
             }
@@ -450,7 +458,7 @@ extension KInterpreter {
                                          b.set(box.value)
                                      }))
         case .tuple(let vals, _):
-            if let i = first.asInt, i < vals.count { return vals[i] }
+            if let i = first.asInt, vals.indices.contains(i) { return vals[i] }
         case .nilValue:
             return .nilValue
         default:
@@ -540,9 +548,11 @@ extension KInterpreter {
             case "*": return .int(x &* y)
             case "/":
                 guard y != 0 else { throw fail("Division by zero", line) }
+                guard x != Int.min || y != -1 else { throw fail("Integer division overflow", line) }
                 return .int(x / y)
             case "%":
                 guard y != 0 else { throw fail("Division by zero", line) }
+                guard x != Int.min || y != -1 else { throw fail("Integer division overflow", line) }
                 return .int(x % y)
             case "&": return .int(x & y)
             case "|": return .int(x | y)

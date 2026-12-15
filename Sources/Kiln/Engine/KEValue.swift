@@ -47,7 +47,7 @@ indirect enum KV {
     var asInt: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d) where d.isFinite: return Int(d)
+        case .double(let d) where d.isFinite: return Int(exactly: d.rounded(.towardZero))
         default: return nil
         }
     }

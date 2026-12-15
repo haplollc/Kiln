@@ -769,7 +769,7 @@ final class KInterpreter {
             case .object(let o):
                 try write(.objectField(o, name), newValue)
             case .tuple(var vals, let labels):
-                if let i = Int(name), i < vals.count { vals[i] = newValue }
+                if let i = Int(name), vals.indices.contains(i) { vals[i] = newValue }
                 else if let i = labels.firstIndex(of: name) { vals[i] = newValue }
                 else { throw fail("Tuple has no element '\(name)'") }
                 try write(base, .tuple(vals, labels))
@@ -1099,17 +1099,12 @@ final class KInterpreter {
         case .dict(let d):
             return d.map { .tuple([$0.key, $0.value], ["key", "value"]) }
         case .range(let lo, let hi, let closed):
-            guard let l = lo.asInt, let h = hi.asInt else {
-                if let l = lo.asDouble, let h = hi.asDouble {
-                    var out: [KV] = []
-                    var x = l
-                    while closed ? x <= h : x < h { out.append(.int(Int(x))); x += 1 }
-                    return out
-                }
-                throw fail("Can't loop over \(describe(v))")
-            }
-            if closed ? h < l : h < l { return [] }
-            if h - l > 1_000_000 { throw fail("That range is too large to loop over") }
+            // asInt already accepts finite, representable fractional values.
+            // Rejecting other bounds avoids a second, trapping conversion.
+            guard let l = lo.asInt, let h = hi.asInt else { throw fail("Use finite integer bounds for a loop") }
+            if h < l { return [] }
+            let (distance, overflow) = h.subtractingReportingOverflow(l)
+            guard !overflow, distance <= 1_000_000 else { throw fail("That range is too large to loop over") }
             return (closed ? Array(l...h) : Array(l..<h)).map { .int($0) }
         case .string(let s): return s.map { .string(String($0)) }
         case .nilValue: return []

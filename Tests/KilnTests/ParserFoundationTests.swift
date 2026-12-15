@@ -965,23 +965,16 @@ final class ParserFoundationTests: XCTestCase {
         }
     }
 
-    // MARK: - Smoke test against the real Desktop file
+    // MARK: - Checked-in library app
 
-    /// Pulls in the current contents of `~/Desktop/LibraryApp.swift` and asserts
-    /// it parses without throwing. Conditional on the file existing so CI on
-    /// other machines doesn't break.
-    func testDesktopLibraryAppParses() throws {
-        let home = NSHomeDirectory()
-        let path = "\(home)/Desktop/LibraryApp.swift"
-        guard FileManager.default.fileExists(atPath: path),
-              let src = try? String(contentsOfFile: path) else {
-            throw XCTSkip("LibraryApp.swift not present on this machine")
-        }
-        do {
-            _ = try parse(src)
-        } catch {
-            XCTFail("LibraryApp.swift failed to parse: \(error.localizedDescription)")
-        }
+    private func librarySource() throws -> String {
+        let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Examples/LibraryApp.swift").standardized
+        return try String(contentsOf: path, encoding: .utf8)
+    }
+
+    func testLibraryExampleParses() throws {
+        _ = try parse(librarySource())
     }
 
     // MARK: - Diagnostic: BookDetailPage stored body contains stateInit nodes
@@ -1024,18 +1017,12 @@ final class ParserFoundationTests: XCTestCase {
 
     // MARK: - Diagnostic: which structs in LibraryApp.swift end up registered?
 
-    func testDiagnoseLibraryAppStructsRegistered() throws {
-        let home = NSHomeDirectory()
-        let path = "\(home)/Desktop/LibraryApp.swift"
-        guard FileManager.default.fileExists(atPath: path),
-              let src = try? String(contentsOfFile: path) else {
-            throw XCTSkip("LibraryApp.swift not present on this machine")
-        }
+    func testLibraryViewsAreRegistered() throws {
+        let src = try librarySource()
         let p = SwiftParser()
         let tokens = try SwiftLexer(source: src).tokenize()
         _ = try p.parse(tokens)
         let names = p.parsedStructs.keys.sorted()
-        print("[DIAG] parsedStructs: \(names)")
         // We at least expect the View structs we care about to be registered.
         XCTAssertTrue(names.contains("BookCard"), "BookCard not registered: \(names)")
         XCTAssertTrue(names.contains("LibraryApp"), "LibraryApp not registered: \(names)")
@@ -1494,195 +1481,21 @@ final class ParserFoundationTests: XCTestCase {
         XCTAssertNotNil(state.functions["Host.header"])
     }
 
-    // MARK: - End-to-end diagnostic for LibraryApp.swift
-
-    /// Run the actual Desktop file through SwiftRunner.shared.run() and emit a
-    /// full report: does it parse, what functions get registered, what's the
-    /// initial state, what does the top-level AST look like after cleanup,
-    /// and can we locate the body view node for LibraryApp.
+    /// Validate the actual search screen, not the small LibraryView near
+    /// the top of the example. No live catalog calls or host storage.
     @MainActor
-    func testDiagnoseLibraryAppEndToEnd() throws {
-        let home = NSHomeDirectory()
-        let path = "\(home)/Desktop/LibraryApp.swift"
-        guard FileManager.default.fileExists(atPath: path),
-              let src = try? String(contentsOfFile: path) else {
-            throw XCTSkip("LibraryApp.swift not present")
-        }
+    func testLibraryExampleRendersOffline() throws {
+        let source = try librarySource() + """
 
-        let runner = SwiftRunner.shared
-        let result = runner.run(src)
-
-        print("=== DIAG: errors ===")
-        print(runner.errors)
-        print("=== DIAG: console ===")
-        print(result.consoleOutput)
-        print("=== DIAG: hasView ===")
-        print(runner.hasView)
-
-        // Peek at the parser's state
-        print("=== DIAG: parsedStructs ===")
-        print(parser.parsedStructs.keys.sorted())
-        print("=== DIAG: parsedSchemas ===")
-        for (k, v) in parser.parsedSchemas.sorted(by: { $0.key < $1.key }) {
-            print("  \(k): \(v)")
-        }
-
-        // Re-parse to inspect AST directly (runner owns its own parser).
-        let standaloneParser = SwiftParser()
-        let lexer = SwiftLexer(source: src)
-        let tokens = try lexer.tokenize()
-        let ast = try standaloneParser.parse(tokens)
-
-        print("=== DIAG: top-level AST statement count ===")
-        if case .block(let stmts) = ast {
-            print(stmts.count)
-            for (i, s) in stmts.enumerated() {
-                switch s {
-                case .functionDecl(let n, _, _, _, _): print("  [\(i)] functionDecl: \(n)")
-                case .enumDeclaration(let n, _, _):    print("  [\(i)] enumDeclaration: \(n)")
-                case .extensionDeclaration(let t, _):  print("  [\(i)] extensionDeclaration: \(t)")
-                case .block:                           print("  [\(i)] block (likely a struct)")
-                case .empty:                           print("  [\(i)] empty")
-                default:                               print("  [\(i)] \(type(of: s))")
-                }
+            struct ContentView: View {
+                var body: some View { LibraryApp() }
             }
-        } else {
-            print("top-level is not a block: \(ast)")
-        }
-
-        print("=== DIAG: parsedStructSchemas ===")
-        print(standaloneParser.parsedSchemas.keys.sorted())
-
-        // Now simulate the full SwiftRunner.run pipeline up to state construction.
-        // We can't inspect the state directly because runner.run returns a view and
-        // keeps state inside DynamicView. Reconstruct state.
-        let state = SwiftRunnerState()
-        func register(_ n: ViewNode) {
-            switch n {
-            case .block(let s): s.forEach(register)
-            case .functionDecl, .enumDeclaration, .extensionDeclaration:
-                state.execute(n)
-            default: break
-            }
-        }
-        register(ast)
-        state.typeSchemas = standaloneParser.parsedSchemas
-
-        print("=== DIAG: registered functions ===")
-        for k in state.functions.keys.sorted() { print("  \(k)") }
-
-        // Preload the @State vars the body reads (from the cleanAST state capture).
-        state.variables["query"] = .string("science fiction")
-        state.variables["books"] = .array([])
-        state.variables["isLoading"] = .boolean(false)
-
-        // First, simulate the full live app: invoke load() (triggered by .task)
-        // and inspect state afterward.
-        state.variables["query"] = .string("science fiction")
-        state.variables["books"] = .array([])
-        state.variables["isLoading"] = .boolean(false)
-        state.variables["errorMessage"] = .nil
-        print("=== DIAG: live-app simulation: invoke load() ===")
-        _ = state.evaluate(try parse("load()"))
-        // Inspect the docs array that was set as a side-effect of search()
-        if case .array(let docs) = state.variables["docs"] ?? .nil {
-            print("  state.variables[docs].count = \(docs.count)")
-            if let first = docs.first {
-                print("  first doc keys (first 400): \(first.description.prefix(400))")
-            }
-        } else {
-            print("  state.variables[docs] type = \(state.variables["docs"] ?? .nil)")
-        }
-        if case .array(let live) = state.variables["books"] ?? .nil {
-            print("  state.variables[books].count = \(live.count)")
-            if let first = live.first { print("  first live book: \(first.description.prefix(400))") }
-        } else {
-            print("  state.variables[books] = \(state.variables["books"] ?? .nil)")
-        }
-        print("  state.typeSchemas: \(state.typeSchemas)")
-        print("  state.variables[isLoading] = \(state.variables["isLoading"] ?? .nil)")
-        print("  state.variables[errorMessage] = \(state.variables["errorMessage"] ?? .nil)")
-
-        // Trace each step of BookService.search manually.
-        print("=== DIAG: step trace ===")
-        let comps0 = state.evaluate(try parse(#"URLComponents(string: "https://openlibrary.org/search.json")"#))
-        state.variables["_c"] = comps0
-        print("  URLComponents: \(comps0)")
-
-        state.execute(try parse(#"_c.queryItems = [URLQueryItem(name: "q", value: "harry potter"), URLQueryItem(name: "limit", value: "3")]"#))
-        print("  after queryItems = [...]: \(state.variables["_c"] ?? .nil)")
-
-        let urlVal = state.evaluate(try parse("_c.url"))
-        print("  _c.url = \(urlVal)")
-
-        let fetchResult = state.evaluate(try parse("URLSession.shared.data(from: _c.url)"))
-        if case .array(let arr) = fetchResult, arr.count == 2 {
-            print("  data bytes count: \((bytesSize(arr[0])))")
-            print("  response: \(arr[1])")
-
-            // Decode directly
-            state.variables["_data"] = arr[0]
-            let decoded = state.evaluate(try parse(
-                "JSONDecoder().decode(OpenLibraryResponse.self, from: _data)"
-            ))
-            print("  decoded top-level: \(searchResultTypeName(decoded))")
-            state.variables["_decoded"] = decoded
-            let docsViaDot = state.evaluate(try parse("_decoded.docs"))
-            print("  _decoded.docs type: \(searchResultTypeName(docsViaDot))")
-            if case .array(let da) = docsViaDot {
-                print("  _decoded.docs count: \(da.count)")
-                if let first = da.first {
-                    print("  first doc snippet: \(first.description.prefix(300))")
-                }
-            }
-        } else {
-            print("  fetch returned (non-tuple): \(fetchResult)")
-        }
-
-        // Dispatch BookService.search end-to-end.
-        print("=== DIAG: BookService.search(query: \"science fiction\") ===")
-        let searchResult = state.evaluate(try parse(#"BookService.search(query: "science fiction")"#))
-        print("  search return type: \(searchResultTypeName(searchResult))")
-        if case .array(let a) = searchResult {
-            print("  docs.count: \(a.count)")
-            if let first = a.first {
-                print("  first doc: \(first.description.prefix(400))")
-            }
-        } else {
-            print("  search returned (non-array): \(searchResult.description.prefix(400))")
-        }
-
-        // Then, mergeBooks over the result + empty enrichment.
-        if case .array = searchResult {
-            state.variables["_docsForTest"] = searchResult
-            state.variables["_enrichmentForTest"] = .object([:])
-            let merged = state.evaluate(try parse(
-                "mergeBooks(docs: _docsForTest, enrichment: _enrichmentForTest)"
-            ))
-            print("=== DIAG: mergeBooks result ===")
-            if case .array(let a) = merged {
-                print("  books count: \(a.count)")
-                if let first = a.first { print("  first book: \(first.description.prefix(400))") }
-            } else {
-                print("  non-array: \(merged.description.prefix(400))")
-            }
-        }
-    }
-
-    private func bytesSize(_ v: Value) -> Int {
-        guard case .object(let d) = v, case .array(let a) = d["bytes"] ?? .nil else { return -1 }
-        return a.count
-    }
-
-    private func searchResultTypeName(_ v: Value) -> String {
-        switch v {
-        case .nil: return "nil"
-        case .array(let a): return "array[\(a.count)]"
-        case .object(let d): return "object(keys: \(d.keys.sorted()))"
-        case .string(let s): return "string(\(s.prefix(60)))"
-        case .number(let n): return "number(\(n))"
-        case .boolean(let b): return "bool(\(b))"
-        }
+            """
+        let result = try XCTUnwrap(Kiln.validateIsolated(source))
+        XCTAssertTrue(result.hasView)
+        XCTAssertTrue(result.renderedContent)
+        XCTAssertTrue(result.errors.isEmpty, "\(result.errors)")
+        XCTAssertTrue(result.isValid)
     }
 
     // MARK: - Deferred initialization (valid Swift: `let x: T` then assigned)
