@@ -10,6 +10,8 @@ public enum KilnInteraction {
         case pressItem(String, occurrence: Int)
         /// A value in the displayed range, snapped to the slider's step.
         case moveSlider(Double, index: Int)
+        /// Select the visible row in a picker with explicit SwiftUI tags.
+        case choose(Int, picker: Int)
         case toggle(Int)
         case type(String, field: Int)
         case reopen
@@ -109,6 +111,14 @@ public enum KilnInteraction {
                     let interpreter = scene.interpreter
                     _ = try interpreter.entry { try interpreter.call(action, [], []) }
                     try scene.render()
+                case .choose(let row, let index):
+                    guard scene.pickers.indices.contains(index) else { throw Problem.missingControl }
+                    let control = scene.pickers[index]
+                    guard control.enabled else { throw Problem.disabledControl }
+                    guard let tags = control.tags else { throw Problem.unsupported }
+                    guard tags.indices.contains(row) else { throw Problem.missingControl }
+                    control.binding.set(tags[row])
+                    try scene.render()
                 case .toggle(let index):
                     guard scene.toggles.indices.contains(index) else { throw Problem.missingControl }
                     let control = scene.toggles[index]
@@ -178,6 +188,7 @@ private extension KilnInteraction {
         var buttons: [String: [(action: KFunction, enabled: Bool)]] = [:]
         var disabledTitles: [String] = []
         var titles: [String] = []
+        var pickers: [(binding: KBinding, enabled: Bool, tags: [KV]?)] = []
         var toggles: [(binding: KBinding, enabled: Bool)] = []
         var sliders: [(binding: KBinding, enabled: Bool, slider: KSliderRange)] = []
         var fields: [(binding: KBinding, enabled: Bool)] = []
@@ -224,6 +235,7 @@ private extension KilnInteraction {
             disabledTitles.removeAll(keepingCapacity: true)
             fields.removeAll(keepingCapacity: true)
             toggles.removeAll(keepingCapacity: true)
+            pickers.removeAll(keepingCapacity: true)
             sliders.removeAll(keepingCapacity: true)
             visits = 0
             let ctx = KSelfContext(type: instance.type, location: .box(KBox(.structV(instance))), storage: storage)
@@ -244,6 +256,12 @@ private extension KilnInteraction {
                 let text = args.first.map { interpreter.describe($0) } ?? ""
                 guard text.utf8.count <= 1024 else { throw Problem.limit }
                 texts.append(text)
+            case .primitive("Label", let args, let labels, _):
+                let a = KArgs(args: args, labels: labels)
+                guard case .string(let title)? = a.first,
+                      case .string? = a["systemImage"] ?? a["image"] else { complete = false; return }
+                guard title.utf8.count <= 1024, texts.count < 80 else { throw Problem.limit }
+                texts.append(title)
             case .primitive("Button", let args, let labels, _):
                 guard args.count == labels.count else { throw Problem.unsupported }
                 var title = ""
@@ -292,6 +310,29 @@ private extension KilnInteraction {
                     let children = try interpreter.entry { try interpreter.callBuilder(row, [item]) }
                     for child in children { try walk(child, depth: depth + 1, enabled: enabled) }
                 }
+            case .primitive("Picker", let args, let labels, _):
+                let a = KArgs(args: args, labels: labels)
+                // Never flatten the options as visible screen content. A
+                // conditional page has to render after a real binding write.
+                complete = false
+                guard case .binding(let binding)? = a["selection"] else { return }
+                pickers.append((binding, enabled, nil))
+                guard case .function(let build)? = a.lastFunction ?? a["content"] else { return }
+                let rows = try interpreter.entry { try interpreter.callBuilder(build, []) }.flatMap(\.flattened)
+                guard (1...24).contains(rows.count) else { return }
+                let selected = binding.get()
+                var tags: [KV] = []
+                for row in rows {
+                    guard let value = row.modifier("tag")?.first,
+                          row.modifier("disabled") == nil, row.modifier("hidden") == nil,
+                          row.modifier("allowsHitTesting") == nil,
+                          !tags.contains(value) else { return }
+                    switch (selected, value) {
+                    case (.string, .string), (.int, .int), (.bool, .bool): tags.append(value)
+                    default: return
+                    }
+                }
+                pickers[pickers.count - 1].tags = tags
             case .primitive("Toggle", let args, let labels, _):
                 let a = KArgs(args: args, labels: labels)
                 if case .binding(let b)? = a["isOn"] { toggles.append((b, enabled)) }
@@ -307,7 +348,8 @@ private extension KilnInteraction {
             case .primitive(let name, let args, _, _):
                 if ["Spacer", "Divider", "EmptyView", "Image"].contains(name) { return }
                 guard ["VStack", "HStack", "ZStack", "ScrollView", "Group", "Form", "Section", "NavigationStack",
-                       "NavigationView", "List", "LazyVStack"].contains(name) else { complete = false; return }
+                       "NavigationView", "List", "LazyVStack", "LazyHStack", "LazyVGrid", "LazyHGrid",
+                       "Grid", "GridRow", "GroupBox"].contains(name) else { complete = false; return }
                 for case .function(let f) in args {
                     let children = try interpreter.entry { try interpreter.callBuilder(f, []) }
                     for child in children { try walk(child, depth: depth + 1, enabled: enabled) }

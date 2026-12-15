@@ -151,6 +151,71 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertEqual(KilnInteraction.run(source, steps: [.type(String(repeating: "a", count: 513), field: 0)]).problem, .limit)
     }
 
+    func testControlsInsideAdaptiveAndExplicitGridsSurviveRelaunch() async {
+        let layouts = [
+            "LazyVGrid(columns: [GridItem(.adaptive(minimum: 230))])",
+            "LazyHGrid(rows: [GridItem(.flexible())])", "LazyHStack", "GroupBox"
+        ]
+        for layout in layouts {
+            let grid = source.replacingOccurrences(of: "VStack {", with: layout + " {")
+            let run = KilnInteraction.run(grid, steps: [
+                .press("Add tile"), .type("Orbit", field: 0), .press("Keep"), .reopen,
+                .expect("Orbit"), .number(3), .absent("missing value")
+            ])
+            XCTAssertEqual(run.passed, 7, layout)
+            XCTAssertNil(run.problem, layout)
+            XCTAssertTrue(run.fullyObserved, layout)
+        }
+        let nested = source.replacingOccurrences(of: "VStack {", with: "Grid { GridRow {")
+            .replacingOccurrences(of: "Text(\"Keep\") }", with: "Text(\"Keep\") } }")
+        let run = KilnInteraction.run(nested, steps: [.press("Add tile"), .number(3)])
+        XCTAssertEqual(run.passed, 2)
+        XCTAssertTrue(run.fullyObserved)
+        let locked = nested.replacingOccurrences(of: "Text(\"Keep\") } }", with: "Text(\"Keep\") } }.disabled(true)")
+        let disabled = KilnInteraction.run(locked, steps: [.press("Add tile"), .number(1)])
+        XCTAssertEqual(disabled.ignoredPresses, 1)
+        XCTAssertEqual(disabled.passed, 2)
+    }
+
+    func testPagePickerUsesRealTagsAndNeverConfusesHiddenPagesWithSelection() async {
+        let code = #"""
+        import SwiftUI
+        struct ContentView: View {
+            @State private var page = 10
+            @AppStorage("idea") var note = ""
+            var body: some View {
+                VStack {
+                    Picker("Page", selection: $page) {
+                        Text("Main").tag(10)
+                        Text("Journal").tag(42)
+                    }.pickerStyle(.segmented)
+                    if page == 10 {
+                        Label("Welcome", systemImage: "heart")
+                    } else {
+                        TextEditor(text: $note)
+                        Text("Kept " + note)
+                    }
+                }
+            }
+        }
+        """#
+        let actions: [KilnInteraction.Step] = [
+            .expect("Welcome"), .choose(1, picker: 0), .expect("Kept"), .type("Orbit", field: 0),
+            .expect("Kept Orbit"), .reopen, .expect("Welcome"), .choose(1, picker: 0), .expect("Kept Orbit")
+        ]
+        let result = KilnInteraction.run(code, steps: actions)
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, actions.count)
+        XCTAssertEqual(KilnInteraction.run(code, steps: [.type("x", field: 0)]).problem, .missingControl)
+        XCTAssertEqual(KilnInteraction.run(code, steps: [.choose(2, picker: 0)]).problem, .missingControl)
+        let locked = code.replacingOccurrences(of: ".pickerStyle(.segmented)", with: ".disabled(true)")
+        XCTAssertEqual(KilnInteraction.run(locked, steps: [.choose(1, picker: 0)]).problem, .disabledControl)
+        for edit in ["", ".tag(10)", ".tag(\"42\")", ".tag(42).disabled(true)"] {
+            let bad = code.replacingOccurrences(of: ".tag(42)", with: edit)
+            XCTAssertEqual(KilnInteraction.run(bad, steps: [.choose(1, picker: 0)]).problem, .unsupported)
+        }
+    }
+
     func testUnknownContainersDoNotPassNegativeAssertions() async {
         let unknown = source.replacingOccurrences(of: "VStack {", with: "TabView {")
         let check = KilnInteraction.run(unknown, steps: [.absent("Winter")])
