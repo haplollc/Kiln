@@ -6,6 +6,11 @@ import Foundation
 public enum KilnInteraction {
     public enum Step: Sendable {
         case press(String)
+        /// Select a particular row only when the test knows its visible order.
+        case pressItem(String, occurrence: Int)
+        /// A value in the displayed range, snapped to the slider's step.
+        case moveSlider(Double, index: Int)
+        case toggle(Int)
         case type(String, field: Int)
         case reopen
         case expect(String)
@@ -84,11 +89,18 @@ public enum KilnInteraction {
                     scene.network.cancel()
                     scene = try Scene(code: source, state: state)
                     try scene.open()
-                case .press(let label):
+                case .press(let label), .pressItem(let label, _):
                     let name = label.lowercased()
                     guard name.utf8.count <= 256 else { throw Problem.limit }
                     guard let actions = scene.buttons[name] else { throw Problem.missingControl }
-                    guard actions.count == 1, let control = actions.first else { throw Problem.ambiguousControl }
+                    let index: Int
+                    if case .pressItem(_, let n) = step { index = n }
+                    else {
+                        guard actions.count == 1 else { throw Problem.ambiguousControl }
+                        index = 0
+                    }
+                    guard actions.indices.contains(index) else { throw Problem.missingControl }
+                    let control = actions[index]
                     guard control.enabled else {
                         result.ignoredPresses += 1
                         break
@@ -96,6 +108,22 @@ public enum KilnInteraction {
                     let action = control.action
                     let interpreter = scene.interpreter
                     _ = try interpreter.entry { try interpreter.call(action, [], []) }
+                    try scene.render()
+                case .toggle(let index):
+                    guard scene.toggles.indices.contains(index) else { throw Problem.missingControl }
+                    let control = scene.toggles[index]
+                    guard control.enabled else { throw Problem.disabledControl }
+                    guard case .bool(let old) = control.binding.get() else { throw Problem.unsupported }
+                    control.binding.set(.bool(!old))
+                    try scene.render()
+                case .moveSlider(let position, let index):
+                    guard scene.sliders.indices.contains(index) else { throw Problem.missingControl }
+                    let control = scene.sliders[index]
+                    guard control.enabled else { throw Problem.disabledControl }
+                    guard let value = control.slider.moved(to: position, binding: control.binding) else {
+                        throw Problem.unsupported
+                    }
+                    control.binding.set(value)
                     try scene.render()
                 case .type(let value, let index):
                     guard value.utf8.count <= 512 else { throw Problem.limit }
@@ -150,6 +178,8 @@ private extension KilnInteraction {
         var buttons: [String: [(action: KFunction, enabled: Bool)]] = [:]
         var disabledTitles: [String] = []
         var titles: [String] = []
+        var toggles: [(binding: KBinding, enabled: Bool)] = []
+        var sliders: [(binding: KBinding, enabled: Bool, slider: KSliderRange)] = []
         var fields: [(binding: KBinding, enabled: Bool)] = []
         var complete = true
         private var visits = 0
@@ -193,6 +223,8 @@ private extension KilnInteraction {
             titles.removeAll(keepingCapacity: true)
             disabledTitles.removeAll(keepingCapacity: true)
             fields.removeAll(keepingCapacity: true)
+            toggles.removeAll(keepingCapacity: true)
+            sliders.removeAll(keepingCapacity: true)
             visits = 0
             let ctx = KSelfContext(type: instance.type, location: .box(KBox(.structV(instance))), storage: storage)
             let env = KEnv(parent: interpreter.globalEnv, selfContext: ctx)
@@ -243,6 +275,33 @@ private extension KilnInteraction {
                 } else {
                     complete = false
                 }
+            case .primitive("ForEach", let args, let labels, _):
+                let a = KArgs(args: args, labels: labels)
+                guard let data = a.first, case .function(let row)? = a.lastFunction else {
+                    complete = false
+                    return
+                }
+                // Do not run arbitrary unbounded row builders. A binding
+                // collection also needs identity-preserving writes that
+                // only the native renderer can currently provide.
+                if case .binding = data { complete = false; return }
+                let items = try interpreter.sequence(data)
+                guard items.count <= 24 else { complete = false; return }
+                for item in items {
+                    guard !Task.isCancelled else { throw Problem.limit }
+                    let children = try interpreter.entry { try interpreter.callBuilder(row, [item]) }
+                    for child in children { try walk(child, depth: depth + 1, enabled: enabled) }
+                }
+            case .primitive("Toggle", let args, let labels, _):
+                let a = KArgs(args: args, labels: labels)
+                if case .binding(let b)? = a["isOn"] { toggles.append((b, enabled)) }
+                complete = false
+            case .primitive("Slider", let args, let labels, _):
+                let a = KArgs(args: args, labels: labels)
+                if case .binding(let b)? = a["value"], let slider = KSliderRange(a) {
+                    sliders.append((b, enabled, slider))
+                }
+                complete = false
             case .primitive("TextField", let args, _, _), .primitive("TextEditor", let args, _, _):
                 for case .binding(let b) in args { fields.append((b, enabled)) }
             case .primitive(let name, let args, _, _):

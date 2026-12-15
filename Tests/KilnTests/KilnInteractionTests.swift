@@ -157,4 +157,88 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertEqual(check.problem, .unsupported)
         XCTAssertFalse(check.fullyObserved)
     }
+
+    func testDeletingTheFinalItemSavesAnEmptyString() async {
+        let source = #"""
+        import SwiftUI
+        struct ContentView: View {
+            @AppStorage("data") var raw = "82,45"
+            var values: [Int] {
+                raw.components(separatedBy: ",").compactMap { Int($0) }
+            }
+            var body: some View {
+                VStack {
+                    Text(raw.isEmpty ? "No entries" : raw)
+                    Button("Remove") {
+                        raw = values.dropLast().map { String($0) }.joined(separator: ",")
+                    }
+                }
+            }
+        }
+        """#
+        let result = KilnInteraction.run(source, steps: [
+            .press("Remove"), .expect("82"), .press("Remove"), .expect("No entries"),
+            .reopen, .expect("No entries"), .absent("82")
+        ])
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, 7)
+    }
+
+    func testInteractionsOpenBoundedRepeatedRowsAndRespectAmbiguity() async {
+        let source = #"""
+        import SwiftUI
+        struct ContentView: View {
+            @State var selected = ""
+            let names = ["Aster", "Yucca", "Juniper"]
+            var body: some View {
+                VStack {
+                    ForEach(names.indices, id: \.self) { i in
+                        Text(names[i])
+                        Button("Pick") { selected = names[i] }
+                    }
+                    Text("Selected " + selected)
+                }
+            }
+        }
+        """#
+        let result = KilnInteraction.run(source, steps: [
+            .expect("Aster"), .expect("Juniper"), .pressItem("Pick", occurrence: 1), .expect("Selected Yucca")
+        ])
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, 4)
+        XCTAssertEqual(KilnInteraction.run(source, steps: [.press("Pick")]).problem, .ambiguousControl)
+        XCTAssertEqual(KilnInteraction.run(source, steps: [.pressItem("Pick", occurrence: -1)]).problem, .missingControl)
+        let tooMany = source.replacingOccurrences(of: "names.indices", with: "0..<100")
+        XCTAssertEqual(KilnInteraction.run(tooMany, steps: [.absent("Juniper")]).problem, .unsupported)
+    }
+
+    func testSliderAndTogglePersistAndDoNotAcceptInvalidValues() async {
+        let code = #"""
+        import SwiftUI
+        struct ContentView: View {
+            @AppStorage("x") var amount = 0.0
+            @AppStorage("f") var enabled = true
+            var body: some View {
+                VStack {
+                    Toggle("Editable", isOn: $enabled)
+                    Slider(value: $amount, in: 0...100, step: 5).disabled(!enabled)
+                    Text(enabled ? "Edit" : "Locked")
+                    Text(String(amount))
+                }
+            }
+        }
+        """#
+        let run = KilnInteraction.run(code, steps: [
+            .moveSlider(43, index: 0), .number(45), .toggle(0), .expect("Locked"),
+            .reopen, .expect("Locked"), .number(45), .moveSlider(30, index: 0)
+        ])
+        XCTAssertEqual(run.passed, 7)
+        XCTAssertEqual(run.problem, .disabledControl)
+        for edit in ["-1", "0", "0.0000001", "101"] {
+            let bad = code.replacingOccurrences(of: "step: 5", with: "step: " + edit)
+            XCTAssertEqual(KilnInteraction.run(bad, steps: [.moveSlider(2, index: 0)]).problem, .missingControl)
+        }
+        XCTAssertEqual(KilnInteraction.run(code, steps: [.moveSlider(.nan, index: 0)]).problem, .unsupported)
+        XCTAssertEqual(KilnInteraction.run(code, steps: [.moveSlider(110, index: 0)]).problem, .unsupported)
+    }
 }

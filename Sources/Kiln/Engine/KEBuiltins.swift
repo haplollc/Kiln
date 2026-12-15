@@ -1665,7 +1665,12 @@ enum KBuiltins {
         case "dropLast": return .array(Array(a.dropLast(args.first?.asInt ?? 1)))
         case "joined":
             let sep = arg("separator")?.asString ?? ""
-            if a.allSatisfy({ if case .array = $0 { return true }; return false }) { return .array(a.flatMap { $0.asArray ?? [] }) }
+            // Empty collections satisfy allSatisfy vacuously. A string
+            // separator must produce an empty string for the last deletion,
+            // otherwise the string-backed AppStorage write gets refused.
+            if !a.isEmpty, a.allSatisfy({ if case .array = $0 { return true }; return false }) {
+                return .array(a.flatMap { $0.asArray ?? [] })
+            }
             return .string(a.map { interp.describe($0) }.joined(separator: sep))
         case "split":
             return .array([.array(a)])
