@@ -18,6 +18,116 @@ final class KilnRequestTests: XCTestCase {
         return interpreter
     }
 
+    func testOptionalSessionToolsSuspendAndPassOnlyExplicitInputs() async throws {
+        var seen: [KilnNetworkSession.ToolCall] = []
+        let session = KilnNetworkSession(approve: { _ in XCTFail("Unexpected URL"); return false })
+        session.onTool = { item in
+            seen.append(item)
+            await Task.yield()
+            switch item {
+            case .lookup: return "Three stories"
+            case .ask: return "Local draft"
+            }
+        }
+        let engine = try await run("""
+        print("started")
+        do {
+            let stories = try await Haplo.lookup("news", query: "technology")
+            print(stories)
+            let text = try await AI.ask("Write two ideas", context: stories)
+            print(text)
+        } catch {
+            print("failed")
+        }
+        """, network: session)
+        XCTAssertEqual(engine.errors, [])
+        XCTAssertEqual(seen, [.lookup(provider: "news", query: "technology"),
+                              .ask(instruction: "Write two ideas", context: "Three stories")])
+        XCTAssertEqual(engine.console.split(separator: "\n"), ["started", "Three stories", "Local draft"])
+    }
+
+    func testModelAccessIsNotGlobalAndRequiresAnEnabledReviewedSession() async throws {
+        let source = """
+        do {
+            let result = try await AI.ask("Example")
+            print(result)
+        } catch {
+            print("declined")
+        }
+        """
+        let allowed = KilnNetworkSession(approve: { _ in false })
+        allowed.onTool = { _ in "Private result" }
+        let absent = KilnNetworkSession(approve: { _ in true })
+        let noReview = KilnNetworkSession()
+        noReview.onTool = { _ in XCTFail("Open session can't call host tools"); return "" }
+        for session in [absent, noReview] {
+            let interpreter = try await run(source, network: session)
+            XCTAssertEqual(interpreter.errors, [])
+            XCTAssertEqual(interpreter.console.split(separator: "\n"), ["declined"])
+        }
+        let interpreter = try await run(source, network: allowed)
+        XCTAssertEqual(interpreter.console.split(separator: "\n"), ["Private result"])
+    }
+
+    func testToolRequestSizeAndCancellationDiscardLateResults() async throws {
+        var count = 0
+        let session = KilnNetworkSession(approve: { _ in false })
+        session.onTool = { _ in
+            count += 1
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            return "obsolete"
+        }
+        for rejected in [KilnNetworkSession.ToolCall.lookup(provider: "news", query: ""),
+                         .ask(instruction: "   ", context: ""),
+                         .ask(instruction: "Read", context: String(repeating: "x", count: 12_289))] {
+            do {
+                _ = try await session.perform(rejected)
+                XCTFail("Invalid input")
+            } catch KilnNetworkSession.ToolIssue.invalid {}
+        }
+        XCTAssertEqual(count, 0)
+        let job = Task { try await session.perform(.ask(instruction: "Draft", context: "")) }
+        for _ in 0..<200 where count == 0 { await Task.yield() }
+        XCTAssertEqual(count, 1)
+        do {
+            _ = try await session.perform(.ask(instruction: "Duplicate", context: ""))
+            XCTFail("Concurrent request")
+        } catch KilnNetworkSession.ToolIssue.busy {}
+        session.cancel()
+        do {
+            _ = try await job.value
+            XCTFail("Cancelled result")
+        } catch is CancellationError {}
+        XCTAssertNil(session.onTool)
+    }
+
+    func testDragGestureCallbacksSeeTranslationsAndPositions() async throws {
+        let session = KilnNetworkSession(approve: { _ in false })
+        let interpreter = try await run("""
+        print("ready")
+        """, network: session, setup: """
+        let drag = DragGesture(minimumDistance: 3)
+            .onChanged { value in
+                print(Int(value.location.x))
+            }
+            .onEnded { value in
+                print(Int(value.translation.height))
+                print(Int(value.predictedEndTranslation.width))
+            }
+        """)
+        XCTAssertEqual(interpreter.errors, [])
+        guard case .native(.object("Gesture", let ref))? = interpreter.globalEnv.vars["drag"]?.value,
+              let object = ref.value as? KGestureValue else { return XCTFail("Expected a drag gesture") }
+        XCTAssertEqual(object.gesture.distance, 3)
+        let position = KGesture.drag(location: .init(x: 41, y: 5), start: .init(x: 2, y: 36),
+                                     translation: .init(width: 39, height: -31),
+                                     end: .init(x: 58, y: 3), prediction: .init(width: 56, height: -33), time: .now)
+        interpreter.perform(object.gesture.changed, [position])
+        interpreter.perform(object.gesture.ended, [position])
+        XCTAssertEqual(interpreter.errors, [])
+        XCTAssertEqual(interpreter.console.split(separator: "\n"), ["ready", "41", "-31", "56"])
+    }
+
     func testSuspendsWithoutReplayingPriorActionsOrBlockingMainActor() async throws {
         var calls = 0
         var ticks = 0

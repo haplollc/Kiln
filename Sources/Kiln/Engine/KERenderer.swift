@@ -151,7 +151,8 @@ final class KTicker: ObservableObject {
     private var timer: Timer?
     private var interval: Double = 0
 
-    func start(_ interval: Double) {
+    func start(_ requested: Double) {
+        let interval = requested.isFinite ? min(86_400, max(0.01, requested)) : 1.0
         guard timer == nil || self.interval != interval else { return }
         timer?.invalidate()
         self.interval = interval
@@ -171,11 +172,18 @@ struct KTimerReceiver: View {
     let action: () -> Void
     let content: AnyView
     @StateObject private var ticker = KTicker()
+    @SwiftUI.Environment(\.scenePhase) private var phase
 
     var body: some View {
         ticker.action = action
         return content
-            .onAppear { ticker.start(interval) }
+            .onAppear { if phase == .active { ticker.start(interval) } }
+            .onChange(of: interval) { _, value in
+                if phase == .active { ticker.start(value) }
+            }
+            .onChange(of: phase) { _, current in
+                if current == .active { ticker.start(interval) } else { ticker.stop() }
+            }
             .onDisappear { ticker.stop() }
     }
 }

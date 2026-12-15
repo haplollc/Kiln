@@ -6,6 +6,18 @@ import Foundation
 @MainActor
 public final class KilnNetworkSession {
     public typealias Approval = @MainActor (URLRequest) async -> Bool
+
+    /// Session-scoped actions. A host may expose local generation or a
+    /// named lookup through its own review UI. No global bridge is used.
+    public enum ToolCall: Equatable, Sendable {
+        case ask(instruction: String, context: String)
+        case lookup(provider: String, query: String)
+    }
+
+    public typealias Tool = @MainActor (ToolCall) async throws -> String
+    public var onTool: Tool?
+    private var currentTool: Task<String, Error>?
+    private var calls = 0
     typealias Transport = @MainActor (URLRequest) async throws -> (Data, URLResponse)
     let review: Approval?
     /// Optional live console for hosts rendering multiple programs at once.
@@ -78,6 +90,9 @@ public final class KilnNetworkSession {
     /// queued actions from this session no longer have access to its views.
     public func cancel() {
         stopped = true
+        currentTool?.cancel()
+        currentTool = nil
+        onTool = nil
         snapshot = nil
         didChange = nil
         refused = nil
@@ -187,6 +202,50 @@ public final class KilnNetworkSession {
         }
         actions[id] = task
         return task
+    }
+
+    enum ToolIssue: LocalizedError {
+        case unavailable, invalid, busy, tooLarge
+        var errorDescription: String? {
+            switch self {
+            case .unavailable: "This host hasn't enabled that action."
+            case .busy: "Finish the current action first."
+            case .invalid: "Use a short, nonempty instruction or search."
+            case .tooLarge: "Use a shorter request or reopen this mini app."
+            }
+        }
+    }
+
+    func perform(_ call: ToolCall) async throws -> String {
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
+        guard isReviewed, let onTool else { throw ToolIssue.unavailable }
+        guard currentTool == nil else { throw ToolIssue.busy }
+        guard calls < 64 else { throw ToolIssue.tooLarge }
+        switch call {
+        case .ask(let instruction, let context):
+            guard instruction.utf8.count <= 2048, context.utf8.count <= 12_288,
+                  !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ToolIssue.invalid }
+        case .lookup(let name, let query):
+            guard !name.isEmpty, name.utf8.count <= 32, query.utf8.count <= 768,
+                  !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ToolIssue.invalid }
+        }
+        calls += 1
+        let job = Task { @MainActor in
+            try Task.checkCancellation()
+            return try await onTool(call)
+        }
+        currentTool = job
+        defer { currentTool = nil }
+        let result = try await withTaskCancellationHandler {
+            try await job.value
+        } onCancel: {
+            job.cancel()
+        }
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
+        guard result.utf8.count <= 32_768 else { throw ToolIssue.tooLarge }
+        return result
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {

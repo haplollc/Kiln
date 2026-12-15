@@ -547,6 +547,7 @@ enum KBuiltins {
     static func construct(_ name: String, _ args: [KV], _ labels: [String?], _ interp: KInterpreter, _ line: Int) throws -> KV {
         func arg(_ l: String) -> KV? { labels.firstIndex(of: l).map { args[$0] } }
         let first = args.first
+        if let gesture = KGesture(name, args, labels) { return gesture.value }
         switch name {
         case "Int", "Int64", "Int32", "UInt", "Int16", "Int8":
             switch first {
@@ -828,6 +829,39 @@ enum KBuiltins {
         let labels = argExprs.map(\.label)
         func arg(_ l: String) -> KV? { labels.firstIndex(of: l).map { args[$0] } }
         switch (typeName, name) {
+        case ("AI", "ask"), ("Haplo", "ask"), ("Haplo", "lookup"):
+            guard interp.asyncFrame != nil else {
+                throw interp.fail("Call \(typeName).\(name) with try await inside a Task.", line)
+            }
+            guard (1...2).contains(args.count), case .string(let text) = args[0] else {
+                throw interp.fail("Provide a string instruction or lookup source.", line)
+            }
+            let operation: KilnNetworkSession.ToolCall
+            if name == "ask" {
+                if args.count == 2 {
+                    guard case .string(let context)? = arg("context") else {
+                        throw interp.fail("Use AI.ask(instruction, context: text).", line)
+                    }
+                    operation = .ask(instruction: text, context: context)
+                } else {
+                    operation = .ask(instruction: text, context: "")
+                }
+            } else {
+                guard args.count == 2, case .string(let query)? = arg("query") else {
+                    throw interp.fail("Use Haplo.lookup(provider, query: text).", line)
+                }
+                operation = .lookup(provider: text, query: query)
+            }
+            let session = interp.network
+            throw KPendingCall {
+                do {
+                    return .string(try await session.perform(operation))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw KEThrown(value: errorValue(error.localizedDescription))
+                }
+            }
         case ("Int", "random"), ("Double", "random"), ("CGFloat", "random"), ("Float", "random"):
             guard case .range(let lo, let hi, let closed)? = arg("in") ?? args.first else { return .int(0) }
             if typeName == "Int", let l = lo.asInt, let h = hi.asInt {
@@ -1755,6 +1789,10 @@ enum KBuiltins {
                 return .native(.format(f))
             }
         case .object(let kind, let ref):
+            if kind == "Gesture", let source = ref.value as? KGestureValue,
+               case .function(let callback)? = args.last, let value = source.gesture.adding(callback, for: name) {
+                return value
+            }
             if let v = try networkMethod(kind, ref, name, args, labels, interp, line) { return v }
             switch (kind, name) {
             case ("DispatchQueue", "asyncAfter"):
