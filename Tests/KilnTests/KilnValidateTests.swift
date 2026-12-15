@@ -118,6 +118,86 @@ final class KilnValidateTests: XCTestCase {
         XCTAssertFalse(v.errors.isEmpty, "runaway recursion should be reported")
     }
 
+    func testInvalidGeneratedStorageReturnsAnActionableError() throws {
+        let result = try XCTUnwrap(Kiln.validateIsolated("""
+        import SwiftUI
+        struct ContentView: View {
+            @State var available = 6
+            @AppStorage("previous") private var previous: Int? { return previous }
+            var body: some View {
+                VStack {
+                    Text("Available: \\(available)")
+                    Button("Undo") {
+                        if let previous = previous { available = previous }
+                    }
+                }
+            }
+        }
+        """))
+        XCTAssertFalse(result.isValid)
+        XCTAssertTrue(result.errors.contains { $0.contains("previous") && $0.contains("stored property") }, "\(result.errors)")
+    }
+
+    func testRecursivePropertiesReturnErrorsInsteadOfExhaustingTheStack() throws {
+        let declarations = [
+            "var item: Int { return item }",
+            "var item: Int { count }; var count: Int { item }",
+            "var item: Int { Self.first }; static var first: Int { Self.first }",
+            "var item: Int { self.item }",
+            "var item: Int { read() }; func read() -> Int { item }",
+            "var item: Int { var inner: Int { inner }; return inner }"
+        ]
+        for declaration in declarations {
+            let result = try XCTUnwrap(Kiln.validateIsolated("""
+            import SwiftUI
+            struct ContentView: View {
+                \(declaration)
+                var body: some View { Text("Value: \\(item)") }
+            }
+            """))
+            XCTAssertFalse(result.isValid, declaration)
+            XCTAssertTrue(result.errors.contains { $0.contains("recursion") }, "\(declaration) \(result.errors)")
+        }
+    }
+
+    func testRecursiveInitializersAndWriteBacksAlsoStop() throws {
+        let cases = [
+            ("", "var item: Int { get { 7 } set { item = newValue } }; var answer: Int { item = 2; return item }"),
+            ("", "var item = 0 { didSet { item = 3 } }; var answer: Int { item = 2; return item }"),
+            ("", "static let first: Int = Self.first; var answer: Int { Self.first }"),
+            ("var loop: Int { loop }", "var answer: Int { loop }"),
+            ("class Chain { var link = Chain() }", "var answer: Int { let value = Chain(); return 0 }")
+        ]
+        for (outside, inside) in cases {
+            let result = try XCTUnwrap(Kiln.validateIsolated("""
+            import SwiftUI
+            \(outside)
+            struct ContentView: View {
+                \(inside)
+                var body: some View { Text("Answer: \\(answer)") }
+            }
+            """))
+            XCTAssertFalse(result.isValid)
+            XCTAssertTrue(result.errors.contains { $0.contains("recursion") }, "\(inside) \(result.errors)")
+        }
+    }
+
+    func testSeparatePropertyReadsDoNotConsumeTheDepthBudget() throws {
+        let result = try XCTUnwrap(Kiln.validateIsolated("""
+        import SwiftUI
+        struct ContentView: View {
+            var start: Int { 7 }
+            var answer: Int {
+                var number = 0
+                for _ in 0..<240 { number += start }
+                return number
+            }
+            var body: some View { Text("Answer \\(answer)") }
+        }
+        """))
+        XCTAssertTrue(result.isValid, "\(result.errors)")
+    }
+
     // A huge for-range in an onTick handler must be capped, not freeze.
     func testHugeRangeIsCapped() {
         let src = """

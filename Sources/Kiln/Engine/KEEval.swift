@@ -947,6 +947,8 @@ extension KInterpreter {
     }
 
     func instantiate(_ t: KType, args: [KV], labels: [String?], line: Int) throws -> KV {
+        try beginCall("the \(t.name) initializer")
+        defer { endCall() }
         try tick()
         if t.isEnum {
             if labels.first == "rawValue", let raw = args.first {
