@@ -340,4 +340,30 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertEqual(KilnInteraction.run(code, steps: [.moveSlider(.nan, index: 0)]).problem, .unsupported)
         XCTAssertEqual(KilnInteraction.run(code, steps: [.moveSlider(110, index: 0)]).problem, .unsupported)
     }
+
+    func testStyledViewsKeepSeparateLimitsOnBodiesAndModifiers() {
+        func sample(_ line: String, count: Int) -> KilnInteraction.Result {
+            let source = """
+            import SwiftUI
+            struct ContentView: View {
+                var body: some View {
+                    VStack {
+                        \(String(repeating: line + "\n", count: count))
+                        Text("Reached the end")
+                    }
+                }
+            }
+            """
+            return KilnInteraction.run(source, steps: [.expect("Reached the end"), .reopen, .expect("Reached the end")])
+        }
+        let label = #"Text("Field").font(.body).bold().accessibilityIdentifier("item")"#
+        let valid = sample(label, count: 50)
+        XCTAssertEqual(valid.passed, 3)
+        XCTAssertTrue(valid.fullyObserved)
+        XCTAssertNil(valid.problem)
+        XCTAssertEqual(sample(label + ".padding(8).padding(4).padding(2)", count: 50).problem, .limit)
+        XCTAssertEqual(sample("Spacer()", count: 181).problem, .limit)
+        XCTAssertEqual(sample(#"Text("A")"#, count: 81).problem, .limit)
+        XCTAssertEqual(sample("Spacer()" + String(repeating: ".padding(4)", count: 44), count: 1).problem, .limit)
+    }
 }

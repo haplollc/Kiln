@@ -194,6 +194,7 @@ private extension KilnInteraction {
         var fields: [(binding: KBinding, enabled: Bool)] = []
         var complete = true
         private var visits = 0
+        private var baseVisits = 0
 
         init(code: String, state: Snapshot) throws {
             let client = KilnNetworkSession(data: state.data, onChange: { state.data = $0 },
@@ -238,6 +239,7 @@ private extension KilnInteraction {
             pickers.removeAll(keepingCapacity: true)
             sliders.removeAll(keepingCapacity: true)
             visits = 0
+            baseVisits = 0
             let ctx = KSelfContext(type: instance.type, location: .box(KBox(.structV(instance))), storage: storage)
             let env = KEnv(parent: interpreter.globalEnv, selfContext: ctx)
             guard let body = instance.type.computed["body"] else { throw Problem.noView }
@@ -249,7 +251,16 @@ private extension KilnInteraction {
 
         func walk(_ view: KView, depth: Int, root: Bool = false, enabled: Bool = true) throws {
             visits += 1
-            guard depth < 40, visits <= 180 else { throw Problem.limit }
+            // Each font, accessibility identifier and other modifier also
+            // appears as a node. Keep the limit on actual views while
+            // bounding the entire traversal, including their modifiers.
+            guard depth < 40, visits <= 320 else { throw Problem.limit }
+            if case .modified = view.kind {
+                // Its base is counted when walked below.
+            } else {
+                baseVisits += 1
+                guard baseVisits <= 180 else { throw Problem.limit }
+            }
             switch view.kind {
             case .primitive("Text", let args, _, _):
                 guard texts.count < 80 else { throw Problem.limit }
