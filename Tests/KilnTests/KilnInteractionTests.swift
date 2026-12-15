@@ -39,6 +39,36 @@ final class KilnInteractionTests: XCTestCase {
         XCTAssertEqual(fresh.savedFields, 0)
     }
 
+    func testLabelsMayBeginOrEndWithPunctuationButCannotMatchPartOfAWord() async {
+        let result = KilnInteraction.run(source, steps: [
+            .type("Check #status. Ready? ✓", field: 0),
+            .expect("#status"), .expect("Ready?"), .expect("✓"),
+            .absent("Ready? later"), .absent("eady?"), .absent("stat"), .absent("tal")
+        ])
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.passed, 8)
+    }
+
+    func testNumberExtractionRespectsSignsGroupingFractionsAndTokenBoundaries() async {
+        func reading(_ text: String, _ value: Double) -> KilnInteraction.Problem? {
+            KilnInteraction.run(source, steps: [.type(text, field: 0), .number(value)]).problem
+        }
+        XCTAssertNil(reading("Total $2,500.75", 2500.75))
+        XCTAssertNil(reading("Score −6", -6))
+        XCTAssertNil(reading("Balance -6", -6))
+        XCTAssertEqual(reading("Balance -6", 6), .mismatch)
+        XCTAssertNil(reading("Half .5", 0.5))
+        XCTAssertNil(reading("Result 0.30000000000000004", 0.3))
+        XCTAssertEqual(reading("Result 0.3001", 0.3), .mismatch)
+        XCTAssertNil(reading("Cost 4.2e3", 4200))
+        XCTAssertEqual(reading("Cost 4.2e3", 3), .mismatch)
+        XCTAssertEqual(reading("Level5", 5), .mismatch)
+        XCTAssertEqual(reading("3,4", 34), .mismatch)
+        XCTAssertEqual(reading("3,4", 4), .mismatch)
+        XCTAssertNil(reading("Numbers 3, 4", 4))
+        XCTAssertEqual(reading("Invalid", .infinity), .limit)
+    }
+
     func testActionBeforeLabelAndSystemImageButtonsFollowRenderer() async {
         let choices = [
             #"Button { n += 2 } label: { Text("Add tile") }"#,

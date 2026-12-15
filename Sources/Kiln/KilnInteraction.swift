@@ -31,6 +31,25 @@ public enum KilnInteraction {
         public internal(set) var fullyObserved = true
     }
 
+    // Accept a signed decimal, fractional result, or a displayed amount
+    // with conventional thousands separators. Don't let "3,4", "Level5"
+    // or "2e10" masquerade as 34, 5 or 10 respectively. Restrict roundoff
+    // tolerance to a few units in the last place.
+    private static let numericLabel = try? NSRegularExpression(
+        pattern: #"(?<![\w.+−-])(?<!\d,)[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\w|[.,]\d)"#
+    )
+
+    private static func displays(_ expected: Double, in label: String) -> Bool {
+        guard let numericLabel else { return false }
+        let text = label as NSString
+        return numericLabel.matches(in: label, range: NSRange(location: 0, length: text.length)).contains { match in
+            let raw = text.substring(with: match.range).replacingOccurrences(of: ",", with: "")
+                .replacingOccurrences(of: "−", with: "-")
+            guard let actual = Double(raw), actual.isFinite else { return false }
+            return actual == expected || abs(actual - expected) <= 4 * max(actual.ulp, expected.ulp)
+        }
+    }
+
     @MainActor
     public static func run(_ source: String, steps: [Step]) -> Result {
         var result = Result()
@@ -86,7 +105,10 @@ public enum KilnInteraction {
                     try scene.render()
                 case .expect(let value), .absent(let value):
                     guard !value.isEmpty && value.utf8.count <= 256 else { throw Problem.limit }
-                    let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: value) + #"\b"#
+                    // A word boundary after a trailing question mark (or
+                    // before a leading symbol) can never match the end of a
+                    // label. Require only that adjoining text is not a word.
+                    let pattern = #"(?<!\w)"# + NSRegularExpression.escapedPattern(for: value) + #"(?!\w)"#
                     let present = result.text.contains { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
                     if case .expect = step {
                         if !present { throw result.fullyObserved ? Problem.mismatch : Problem.unsupported }
@@ -95,10 +117,8 @@ public enum KilnInteraction {
                         if !result.fullyObserved { throw Problem.unsupported }
                     }
                 case .number(let value):
-                    let found = result.text.contains { text in
-                        text.replacingOccurrences(of: ",", with: "")
-                            .split { !$0.isNumber && $0 != "." && $0 != "-" }.compactMap { Double($0) }.contains(value)
-                    }
+                    guard value.isFinite else { throw Problem.limit }
+                    let found = result.text.contains { displays(value, in: $0) }
                     if !found { throw result.fullyObserved ? Problem.mismatch : Problem.unsupported }
                 }
                 try observe()
